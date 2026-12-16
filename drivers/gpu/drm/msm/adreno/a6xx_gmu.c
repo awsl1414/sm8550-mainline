@@ -345,7 +345,7 @@ static int a6xx_gmu_hfi_start(struct a6xx_gmu *gmu)
 	gmu_write(gmu, REG_A6XX_GMU_HFI_CTRL_INIT, 1);
 
 	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_HFI_CTRL_STATUS, val,
-		val & 1, 100, 10000);
+		val & 1, 100, 100000);
 	if (ret)
 		DRM_DEV_ERROR(gmu->dev, "Unable to start the HFI queues\n");
 
@@ -435,7 +435,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	do {
 		/* Wait for the acknowledge interrupt */
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
-			val & (1 << ack), 100, 10000);
+			val & (1 << ack), 100, 100000);
 
 		if (!ret)
 			break;
