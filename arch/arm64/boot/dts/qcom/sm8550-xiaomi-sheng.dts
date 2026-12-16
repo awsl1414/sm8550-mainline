@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm8550.dtsi"
@@ -62,6 +63,14 @@
 	aliases {
 		serial0 = &uart7;
 		serial1 = &uart14;
+	};
+
+	smp2p-sleepstate {
+		compatible = "qcom,smp2p-sleepstate";
+		qcom,smem-states = <&smp2p_adsp_sleepstate_out 12>;
+		interrupt-parent = <&smp2p_adsp_sleepstate_in>;
+		interrupts = <0 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "smp2p-sleepstate-in";
 	};
 
 	chosen {
@@ -2186,4 +2195,35 @@
 
 &xo_board {
 	clock-frequency = <76800000>;
+};
+
+/*
+ * The vendor firmware publishes the SMP2P sleep-state entries used by the
+ * DSPs to learn that the application processor is entering system sleep.
+ * Mainline does not describe them, so the ADSP keeps signalling the AP as
+ * if it were awake.
+ */
+&{/smp2p-adsp} {
+	smp2p_adsp_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	smp2p_adsp_sleepstate_in: sleepstate-in {
+		qcom,entry-name = "sleepstate_see";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+	};
+};
+
+/*
+ * Arm the ADSP GLINK IPC interrupt as a system wakeup source while suspended,
+ * so that charger/connector notifications the ADSP sends during s2idle are
+ * taken as a wakeup in the hard IRQ (the RX callback runs too late to abort
+ * suspend-to-idle).  See qcom_glink_smem.c.
+ */
+&remoteproc_adsp {
+	glink-edge {
+		qcom,wakeup-source;
+	};
 };
