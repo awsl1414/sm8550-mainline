@@ -189,13 +189,6 @@
 		#size-cells = <0>;
 		orientation-gpios = <&tlmm 11 GPIO_ACTIVE_HIGH>;
 
-		nvmem-cells = <&charge_limit_en>,
-			      <&charge_limit_end>,
-			      <&charge_limit_delta>;
-		nvmem-cell-names = "charge_limit_en",
-				   "charge_limit_end",
-				   "charge_limit_delta";
-
 		connector@0 {
 			compatible = "usb-c-connector";
 			reg = <0>;
@@ -1830,28 +1823,6 @@
 		output-enable;
 		bias-disable;
 		power-source = <0>;
-	};
-};
-
-&pmk8550 {
-	pmk8550_sdam_15: nvram@7e00 {
-		compatible = "qcom,spmi-sdam";
-		reg = <0x7e00>;
-		#address-cells = <1>;
-		#size-cells = <1>;
-		ranges = <0 0x7e00 0x100>;
-
-		charge_limit_en: charge-limit-en@73 {
-			reg = <0x73 0x1>;
-		};
-
-		charge_limit_end: charge-limit-end@75 {
-			reg = <0x75 0x1>;
-		};
-
-		charge_limit_delta: charge-limit-delta@76 {
-			reg = <0x76 0x1>;
-		};
 	};
 };
 
