@@ -3624,8 +3624,25 @@ static int __maybe_unused wcd938x_resume(struct device *dev)
 	if (!tx_regmap)
 		return 0;
 
+	/*
+	 * The rails were cut in suspend_late, so the TX slave has to re-enumerate
+	 * before it answers again.  Until it does, its commands are ignored
+	 * (-ENODATA); leave the cache dirty and let wcd_update_status() sync it
+	 * once the slave reports SDW_SLAVE_ATTACHED.
+	 */
+	if (wcd938x->sdw_priv[AIF1_CAP]->sdev->status != SDW_SLAVE_ATTACHED) {
+		dev_dbg(dev, "TX slave not attached, deferring register sync\n");
+		return 0;
+	}
+
 	regcache_cache_only(tx_regmap, false);
 	ret = regcache_sync(tx_regmap);
+	if (ret == -ENODATA) {
+		dev_dbg(dev, "TX slave not responding yet, deferring register sync\n");
+		regcache_cache_only(tx_regmap, true);
+		regcache_mark_dirty(tx_regmap);
+		return 0;
+	}
 	if (ret) {
 		dev_err(dev, "failed to sync codec registers: %d\n", ret);
 		regcache_cache_only(tx_regmap, true);
