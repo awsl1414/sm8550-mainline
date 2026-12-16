@@ -16,6 +16,7 @@
 #include <linux/soc/qcom/qcom_battmgr.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/spinlock.h>
 #include <linux/math.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
@@ -23,6 +24,8 @@
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
+#define BATTMGR_NO_PROPERTY	(-1)
+#define BATTMGR_MAX_STALE_REQUESTS	8
 
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
@@ -396,11 +399,24 @@ struct qcom_battmgr {
 
 	enum qcom_battmgr_unit unit;
 
+	/* The receive callback and PDR run outside the request mutex. */
+	spinlock_t response_lock;
 	int error;
 	struct completion ack;
+	u32 request_opcode;
+	int request_property;
+	bool request_pending;
+	bool request_stale_seen;
+	unsigned int service_generation;
+	struct {
+		u32 opcode;
+		int property;
+	} stale_requests[BATTMGR_MAX_STALE_REQUESTS];
+	unsigned int stale_request_count;
 
 	bool service_up;
 	bool stopping;
+	bool quiesce_external;
 
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
@@ -408,8 +424,6 @@ struct qcom_battmgr {
 	struct qcom_battmgr_usb usb;
 	struct qcom_battmgr_wireless wireless;
 
-	bool xiaomi_prop_pending;
-	unsigned int xiaomi_prop;
 	u32 xiaomi_prop_value;
 	u8 xiaomi_prop_data[32];
 	size_t xiaomi_prop_data_len;
@@ -427,70 +441,245 @@ struct qcom_battmgr {
 static struct qcom_battmgr *xiaomi_battmgr;
 static DEFINE_MUTEX(xiaomi_battmgr_lock);
 
-static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
+static void qcom_battmgr_add_stale_locked(struct qcom_battmgr *battmgr,
+					  unsigned int opcode, int property)
 {
+	unsigned int i;
+
+	for (i = 0; i < battmgr->stale_request_count; i++) {
+		if (battmgr->stale_requests[i].opcode == opcode &&
+		    battmgr->stale_requests[i].property == property)
+			return;
+	}
+
+	if (battmgr->stale_request_count == BATTMGR_MAX_STALE_REQUESTS) {
+		memmove(&battmgr->stale_requests[0],
+			&battmgr->stale_requests[1],
+			sizeof(battmgr->stale_requests[0]) *
+			(BATTMGR_MAX_STALE_REQUESTS - 1));
+		battmgr->stale_request_count--;
+	}
+
+	battmgr->stale_requests[battmgr->stale_request_count].opcode = opcode;
+	battmgr->stale_requests[battmgr->stale_request_count].property = property;
+	battmgr->stale_request_count++;
+}
+
+static bool qcom_battmgr_take_stale_locked(struct qcom_battmgr *battmgr,
+					   unsigned int opcode, int property)
+{
+	unsigned int i;
+
+	for (i = 0; i < battmgr->stale_request_count; i++) {
+		if (battmgr->stale_requests[i].opcode == opcode &&
+		    battmgr->stale_requests[i].property == property) {
+			battmgr->stale_requests[i] =
+				battmgr->stale_requests[battmgr->stale_request_count - 1];
+			battmgr->stale_request_count--;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void qcom_battmgr_clear_stale_locked(struct qcom_battmgr *battmgr)
+{
+	battmgr->stale_request_count = 0;
+}
+
+static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, size_t len,
+				   int property, unsigned long timeout, bool internal)
+{
+	const struct pmic_glink_hdr *hdr = data;
+	unsigned int opcode = le32_to_cpu(hdr->opcode);
+	bool add_stale;
 	unsigned long left;
 	int ret;
 
 	lockdep_assert_held(&battmgr->lock);
-	if (battmgr->stopping)
+	if (battmgr->stopping ||
+	    (READ_ONCE(battmgr->quiesce_external) && !internal))
 		return -ENODEV;
 
-	reinit_completion(&battmgr->ack);
+	scoped_guard(spinlock_irqsave, &battmgr->response_lock) {
+		if (!battmgr->service_up)
+			return -EAGAIN;
 
-	battmgr->error = 0;
+		reinit_completion(&battmgr->ack);
+		battmgr->error = 0;
+		battmgr->request_opcode = opcode;
+		battmgr->request_property = property;
+		battmgr->request_pending = true;
+		battmgr->request_stale_seen = false;
+	}
 
 	ret = pmic_glink_send(battmgr->client, data, len);
-	if (ret < 0)
+	if (ret)
+		left = 0;
+	else
+		left = wait_for_completion_timeout(&battmgr->ack, timeout);
+
+	guard(spinlock_irqsave)(&battmgr->response_lock);
+	if (battmgr->request_pending) {
+		add_stale = !ret && !battmgr->request_stale_seen;
+		battmgr->request_pending = false;
+		if (add_stale)
+			qcom_battmgr_add_stale_locked(battmgr, opcode, property);
+		if (!ret)
+			ret = -ETIMEDOUT;
 		return ret;
+	}
 
-	left = wait_for_completion_timeout(&battmgr->ack, HZ);
-	if (!left)
-		return -ETIMEDOUT;
-
-	return battmgr->error;
+	return battmgr->error > 0 ? -EIO : battmgr->error;
 }
 
-static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
-					 int property, u32 value)
+static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len, int property)
+{
+	return qcom_battmgr_do_request(battmgr, data, len, property, HZ, false);
+}
+
+/*
+ * Xiaomi's vendor qti_battery_charger enum battery_property_id inserts
+ * BATT_CONSTANT_CURRENT (12) after BATT_CHG_CTRL_LIM_MAX (11), shifting
+ * every later regular battery property ID by one.  Translate driver IDs
+ * to firmware IDs on requests and back on replies from the same table so
+ * request matching and response decoding cannot drift.
+ *
+ * Source: LineageOS/android_kernel_xiaomi_sm8550
+ * drivers/power/supply/qti_battery_charger.c, enum battery_property_id.
+ */
+static const struct qcom_battmgr_bat_prop_id {
+	u8 driver;
+	u8 firmware;
+} xiaomi_bat_prop_map[] = {
+	{ BATT_TEMP,			BATT_TEMP + 1 },
+	{ BATT_TECHNOLOGY,		BATT_TECHNOLOGY + 1 },
+	{ BATT_CHG_COUNTER,		BATT_CHG_COUNTER + 1 },
+	{ BATT_CYCLE_COUNT,		BATT_CYCLE_COUNT + 1 },
+	{ BATT_CHG_FULL_DESIGN,		BATT_CHG_FULL_DESIGN + 1 },
+	{ BATT_CHG_FULL,		BATT_CHG_FULL + 1 },
+	{ BATT_MODEL_NAME,		BATT_MODEL_NAME + 1 },
+	{ BATT_TTF_AVG,			BATT_TTF_AVG + 1 },
+	{ BATT_TTE_AVG,			BATT_TTE_AVG + 1 },
+	{ BATT_RESISTANCE,		BATT_RESISTANCE + 1 },
+	{ BATT_POWER_NOW,		BATT_POWER_NOW + 1 },
+	{ BATT_POWER_AVG,		BATT_POWER_AVG + 1 },
+	{ BATT_CHG_CTRL_EN,		BATT_CHG_CTRL_EN + 1 },
+	{ BATT_CHG_CTRL_START_THR,	BATT_CHG_CTRL_START_THR + 1 },
+	{ BATT_CHG_CTRL_END_THR,	BATT_CHG_CTRL_END_THR + 1 },
+};
+
+static int qcom_battmgr_bat_prop_firmware(struct qcom_battmgr *battmgr, unsigned int property)
+{
+	unsigned int i;
+
+	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
+		return property;
+
+	for (i = 0; i < ARRAY_SIZE(xiaomi_bat_prop_map); i++)
+		if (xiaomi_bat_prop_map[i].driver == property)
+			return xiaomi_bat_prop_map[i].firmware;
+
+	return property;
+}
+
+static int qcom_battmgr_bat_prop_driver(struct qcom_battmgr *battmgr, unsigned int property)
+{
+	unsigned int i;
+
+	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
+		return property;
+
+	for (i = 0; i < ARRAY_SIZE(xiaomi_bat_prop_map); i++)
+		if (xiaomi_bat_prop_map[i].firmware == property)
+			return xiaomi_bat_prop_map[i].driver;
+
+	return property;
+}
+
+static int qcom_battmgr_message_property(struct qcom_battmgr *battmgr, unsigned int opcode,
+					 const struct qcom_battmgr_message *resp, size_t len)
+{
+	unsigned int property;
+
+	if (len < sizeof(resp->hdr) + sizeof(resp->intval.property))
+		return BATTMGR_NO_PROPERTY;
+
+	switch (opcode) {
+	case BATTMGR_XM_PROPERTY_GET:
+	case BATTMGR_XM_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_GET:
+	case BATTMGR_USB_PROPERTY_SET:
+	case BATTMGR_WLS_PROPERTY_GET:
+	case BATTMGR_WLS_PROPERTY_SET:
+		return le32_to_cpu(resp->intval.property);
+	case BATTMGR_BAT_PROPERTY_GET:
+	case BATTMGR_BAT_PROPERTY_SET:
+		property = le32_to_cpu(resp->intval.property);
+		return qcom_battmgr_bat_prop_driver(battmgr, property);
+	default:
+		return BATTMGR_NO_PROPERTY;
+	}
+}
+
+static int qcom_battmgr_request_property_internal(struct qcom_battmgr *battmgr, int opcode,
+						  int property, u32 value, unsigned long timeout,
+						  bool internal)
 {
 	struct qcom_battmgr_property_request request = {
 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
 		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
 		.hdr.opcode = cpu_to_le32(opcode),
 		.battery = cpu_to_le32(0),
-		.property = cpu_to_le32(property),
 		.value = cpu_to_le32(value),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
+	    (opcode == BATTMGR_BAT_PROPERTY_GET || opcode == BATTMGR_BAT_PROPERTY_SET))
+		request.property = cpu_to_le32(qcom_battmgr_bat_prop_firmware(battmgr, property));
+	else
+		request.property = cpu_to_le32(property);
+
+	return qcom_battmgr_do_request(battmgr, &request, sizeof(request), property,
+				       timeout, internal);
 }
 
-static int qcom_battmgr_xiaomi_request_property(struct qcom_battmgr *battmgr, int opcode,
-						int property, u32 value, u32 *out_value)
+static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
+					 int property, u32 value)
+{
+	return qcom_battmgr_request_property_internal(battmgr, opcode, property, value,
+						      HZ, false);
+}
+
+static int qcom_battmgr_xiaomi_request_property_ex(struct qcom_battmgr *battmgr, int opcode,
+						   int property, u32 value, u32 *out_value,
+						   unsigned long timeout, bool internal)
 {
 	int ret;
 
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return -EOPNOTSUPP;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
 	mutex_lock(&battmgr->lock);
-	battmgr->xiaomi_prop_pending = true;
-	battmgr->xiaomi_prop = property;
 	battmgr->xiaomi_prop_value = 0;
 	battmgr->xiaomi_prop_data_len = 0;
 
-	ret = qcom_battmgr_request_property(battmgr, opcode, property, value);
+	ret = qcom_battmgr_request_property_internal(battmgr, opcode, property, value,
+						     timeout, internal);
 	if (!ret && out_value)
 		*out_value = battmgr->xiaomi_prop_value;
 
-	battmgr->xiaomi_prop_pending = false;
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
+}
+
+static int qcom_battmgr_xiaomi_request_property(struct qcom_battmgr *battmgr, int opcode,
+						int property, u32 value, u32 *out_value)
+{
+	return qcom_battmgr_xiaomi_request_property_ex(battmgr, opcode, property, value,
+						       out_value, HZ, false);
 }
 
 int qcom_battmgr_set_keyboard_plugin(bool attached)
@@ -576,19 +765,14 @@ static int qcom_battmgr_xiaomi_request_vdm(struct qcom_battmgr *battmgr, int opc
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return -EOPNOTSUPP;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
 	if (data)
 		memcpy(request.data, data, sizeof(request.data));
 
 	mutex_lock(&battmgr->lock);
-	battmgr->xiaomi_prop_pending = true;
-	battmgr->xiaomi_prop = property;
 	battmgr->xiaomi_prop_value = 0;
 	battmgr->xiaomi_prop_data_len = 0;
 
-	ret = qcom_battmgr_request(battmgr, &request, sizeof(request));
+	ret = qcom_battmgr_request(battmgr, &request, sizeof(request), property);
 	if (!ret && out_data) {
 		if (battmgr->xiaomi_prop_data_len < sizeof(request.data)) {
 			ret = -ENODATA;
@@ -597,7 +781,6 @@ static int qcom_battmgr_xiaomi_request_vdm(struct qcom_battmgr *battmgr, int opc
 		}
 	}
 
-	battmgr->xiaomi_prop_pending = false;
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
@@ -619,19 +802,14 @@ static int qcom_battmgr_xiaomi_request_digest(struct qcom_battmgr *battmgr, int 
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return -EOPNOTSUPP;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
 	if (digest)
 		memcpy(request.digest, digest, sizeof(request.digest));
 
 	mutex_lock(&battmgr->lock);
-	battmgr->xiaomi_prop_pending = true;
-	battmgr->xiaomi_prop = XM_BATT_VERIFY_DIGEST;
 	battmgr->xiaomi_prop_value = 0;
 	battmgr->xiaomi_prop_data_len = 0;
 
-	ret = qcom_battmgr_request(battmgr, &request, sizeof(request));
+	ret = qcom_battmgr_request(battmgr, &request, sizeof(request), XM_BATT_VERIFY_DIGEST);
 	if (!ret && out_digest) {
 		if (battmgr->xiaomi_prop_data_len < sizeof(request.digest)) {
 			ret = -ENODATA;
@@ -641,7 +819,6 @@ static int qcom_battmgr_xiaomi_request_digest(struct qcom_battmgr *battmgr, int 
 		}
 	}
 
-	battmgr->xiaomi_prop_pending = false;
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
@@ -656,7 +833,7 @@ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
 		.battery_id = cpu_to_le32(0),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
@@ -668,7 +845,7 @@ static int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
 		.battery_id = cpu_to_le32(0),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
@@ -681,7 +858,7 @@ static int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
 		.percent = cpu_to_le32(100),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr)
@@ -694,7 +871,7 @@ static int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr)
 		.rate = cpu_to_le32(0),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static const u8 sm8350_bat_prop_map[] = {
@@ -795,7 +972,7 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	enum qcom_battmgr_unit unit = battmgr->unit;
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
@@ -951,7 +1128,7 @@ static int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
 		.delta_soc = cpu_to_le32(delta_soc),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr, int start_soc)
@@ -1057,7 +1234,7 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
 {
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	switch (psp) {
@@ -1648,7 +1825,7 @@ static int qcom_battmgr_ac_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
@@ -1713,7 +1890,7 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
@@ -1836,7 +2013,7 @@ static int qcom_battmgr_wls_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
@@ -1995,6 +2172,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 	if (payload_len < sizeof(__le32)) {
 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
 			 opcode, len);
+		battmgr->error = -ENODATA;
 		return;
 	}
 
@@ -2097,8 +2275,6 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
 		break;
 	}
-
-	complete(&battmgr->ack);
 }
 
 static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
@@ -2113,6 +2289,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	if (payload_len < sizeof(__le32)) {
 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
 			 opcode, len);
+		battmgr->error = -ENODATA;
 		return;
 	}
 
@@ -2125,11 +2302,6 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 
-		if (!battmgr->xiaomi_prop_pending || property != battmgr->xiaomi_prop) {
-			dev_dbg(battmgr->dev, "unsolicited Xiaomi property %#x response\n", property);
-			return;
-		}
-
 		if (payload_len == sizeof(resp->intval)) {
 			battmgr->error = le32_to_cpu(resp->intval.result);
 			if (!battmgr->error)
@@ -2137,7 +2309,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 
-		if (payload_len > sizeof(resp->intval.property)) {
+		if (payload_len >= sizeof(resp->intval.property) +
+				    sizeof(resp->intval.value)) {
 			size_t data_len = min_t(size_t,
 						payload_len - sizeof(resp->intval.property),
 						sizeof(battmgr->xiaomi_prop_data));
@@ -2169,14 +2342,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 
-		if (battmgr->variant == XIAOMI_BATTMGR_SM8550) {
-			/* Xiaomi added BATT_CONSTANT_CURRENT after BATT_CHG_CTRL_LIM_MAX according
-			 * to their code, but it also seems that two properties got removed?
-			 * Fix properties after BATT_CHG_CTRL_LIM_MAX by decreasing property by 1
-			 */
-			if (property > BATT_CHG_CTRL_LIM_MAX)
-				property--;
-		}
+		if (battmgr->variant == XIAOMI_BATTMGR_SM8550)
+			property = qcom_battmgr_bat_prop_driver(battmgr, property);
 		if (property == BATT_MODEL_NAME) {
 			if (payload_len != sizeof(resp->strval)) {
 				dev_warn(battmgr->dev,
@@ -2196,7 +2363,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 			battmgr->error = le32_to_cpu(resp->intval.result);
 			if (battmgr->error)
-				goto out_complete;
+				return;
 		}
 
 		switch (property) {
@@ -2291,7 +2458,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		battmgr->error = le32_to_cpu(resp->intval.result);
 		if (battmgr->error)
-			goto out_complete;
+			return;
 
 		switch (property) {
 		case USB_ONLINE:
@@ -2332,7 +2499,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		battmgr->error = le32_to_cpu(resp->intval.result);
 		if (battmgr->error)
-			goto out_complete;
+			return;
 
 		switch (property) {
 		case WLS_ONLINE:
@@ -2365,23 +2532,47 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		break;
 	}
 
-out_complete:
-	complete(&battmgr->ack);
 }
 
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
-	const struct pmic_glink_hdr *hdr = data;
+	const struct qcom_battmgr_message *resp = data;
 	struct qcom_battmgr *battmgr = priv;
-	unsigned int opcode = le32_to_cpu(hdr->opcode);
+	unsigned int opcode;
+	int property;
 
-	if (opcode == BATTMGR_NOTIFICATION)
+	if (len < sizeof(resp->hdr))
+		return;
+
+	opcode = le32_to_cpu(resp->hdr.opcode);
+	if (opcode == BATTMGR_NOTIFICATION) {
 		qcom_battmgr_notification(battmgr, data, len);
-	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
-		 battmgr->variant == QCOM_BATTMGR_X1E80100)
+		return;
+	}
+
+	property = qcom_battmgr_message_property(battmgr, opcode, resp, len);
+
+	guard(spinlock_irqsave)(&battmgr->response_lock);
+	if (qcom_battmgr_take_stale_locked(battmgr, opcode, property)) {
+		if (battmgr->request_pending &&
+		    battmgr->request_opcode == opcode &&
+		    battmgr->request_property == property)
+			battmgr->request_stale_seen = true;
+		return;
+	}
+
+	if (!battmgr->request_pending || opcode != battmgr->request_opcode ||
+	    property != battmgr->request_property)
+		return;
+
+	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+	    battmgr->variant == QCOM_BATTMGR_X1E80100)
 		qcom_battmgr_sc8280xp_callback(battmgr, data, len);
 	else
 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+
+	battmgr->request_pending = false;
+	complete(&battmgr->ack);
 }
 
 static void qcom_battmgr_enable_worker(struct work_struct *work)
@@ -2395,21 +2586,35 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	int ret;
 
 	scoped_guard(mutex, &battmgr->lock)
-		ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
-	if (ret && ret != -ENODEV)
+		ret = qcom_battmgr_request(battmgr, &req, sizeof(req), BATTMGR_NO_PROPERTY);
+	if (ret && ret != -ENODEV && ret != -EAGAIN && ret != -ECONNRESET)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
 {
 	struct qcom_battmgr *battmgr = priv;
+	bool up = state == SERVREG_SERVICE_STATE_UP;
+	bool schedule_enable = false;
 
-	if (state == SERVREG_SERVICE_STATE_UP) {
-		battmgr->service_up = true;
-		schedule_work(&battmgr->enable_work);
-	} else {
-		battmgr->service_up = false;
+	guard(spinlock_irqsave)(&battmgr->response_lock);
+	if (battmgr->service_up == up)
+		return;
+
+	WRITE_ONCE(battmgr->service_generation, battmgr->service_generation + 1);
+	WRITE_ONCE(battmgr->service_up, up);
+	qcom_battmgr_clear_stale_locked(battmgr);
+	if (up) {
+		if (!READ_ONCE(battmgr->quiesce_external) && !READ_ONCE(battmgr->stopping))
+			schedule_enable = true;
+	} else if (battmgr->request_pending) {
+		battmgr->error = -ECONNRESET;
+		battmgr->request_pending = false;
+		complete(&battmgr->ack);
 	}
+
+	if (schedule_enable)
+		schedule_work(&battmgr->enable_work);
 }
 
 static const struct of_device_id qcom_battmgr_of_variants[] = {
@@ -2453,6 +2658,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	psy_cfg_supply.num_supplicants = 1;
 
 	mutex_init(&battmgr->lock);
+	spin_lock_init(&battmgr->response_lock);
 	init_completion(&battmgr->ack);
 
 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
