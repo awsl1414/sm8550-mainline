@@ -563,21 +563,11 @@ static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
 	struct drm_crtc *crtc;
 
 	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {
-		struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
-		struct drm_encoder *encoder;
-
 		if (!crtc->state->active)
 			continue;
 
 		trace_dpu_kms_commit(DRMID(crtc));
 		dpu_crtc_commit_kickoff(crtc);
-
-		if (cstate->seamless_mode_prepared) {
-			drm_for_each_encoder_mask(encoder, crtc->dev,
-						  crtc->state->encoder_mask)
-				dpu_encoder_complete_seamless_mode(encoder);
-			cstate->seamless_mode_prepared = false;
-		}
 	}
 }
 
@@ -588,8 +578,35 @@ static void dpu_kms_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 
 	DPU_ATRACE_BEGIN("kms_complete_commit");
 
-	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask)
+	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {
+		struct dpu_crtc_state *cstate = to_dpu_crtc_state(crtc->state);
+		struct drm_encoder *encoder;
+
+		if (cstate->seamless_mode_prepared) {
+			/*
+			 * Clear REG_DSI_TIMING_DB_MODE only after wait_flush()
+			 * has completed (i.e. VSYNC has latched the new timing).
+			 * Clearing it right after kickoff leaves only a 2 ms
+			 * window and at 30 Hz (33.3 ms frame) clears the double
+			 * buffer mode mid-frame before VSYNC ever latches.
+			 *
+			 * This runs under the CRTC locks held by
+			 * msm_atomic_commit_tail().  Each seamless completion
+			 * sleeps 2 ms per DSI host in
+			 * msm_dsi_host_timing_db_update(false) (up to two bonded
+			 * hosts, so ~4 ms per seamless CRTC), extending the
+			 * lock hold time by that amount.  Sleeping is allowed
+			 * here (mutex, not spinlock) and no other lock ordering
+			 * is introduced.
+			 */
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask)
+				dpu_encoder_complete_seamless_mode(encoder);
+			cstate->seamless_mode_prepared = false;
+		}
+
 		dpu_crtc_complete_commit(crtc);
+	}
 
 	DPU_ATRACE_END("kms_complete_commit");
 }
