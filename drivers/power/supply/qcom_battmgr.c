@@ -3154,6 +3154,40 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 }
 
+/*
+ * Only a charger attach while the corresponding supply is still offline is
+ * worth waking the system for; periodic PPS/telemetry property updates and
+ * battery status notifications are held back by pmic_glink and must not wake
+ * it (cable detach is handled by ucsi_glink).  pmic_glink calls this filter
+ * for each notification while the battery manager device may wake the system.
+ */
+static bool qcom_battmgr_is_charger_notification(const void *data, size_t len, void *priv)
+{
+	const struct qcom_battmgr_message *msg = data;
+	struct qcom_battmgr *battmgr = priv;
+	unsigned int notification;
+
+	if (len < sizeof(msg->hdr) + sizeof(msg->notification))
+		return false;
+	if (le32_to_cpu(msg->hdr.opcode) != BATTMGR_NOTIFICATION)
+		return false;
+
+	notification = le32_to_cpu(msg->notification) & 0xff;
+
+	/*
+	 * Wake on charger attach when offline so the charger stack runs, but
+	 * mute periodic PPS/telemetry property updates while already online;
+	 * cable detach is handled by ucsi_glink.  Based on
+	 * Mark8924/sm8550-mainline#2.
+	 */
+	if (notification == NOTIF_USB_PROPERTY)
+		return !READ_ONCE(battmgr->usb.online);
+	if (notification == NOTIF_WLS_PROPERTY)
+		return !READ_ONCE(battmgr->wireless.online);
+
+	return false;
+}
+
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
 	const struct qcom_battmgr_message *resp = data;
@@ -3309,6 +3343,18 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	psy_cfg_supply.supplied_to = qcom_battmgr_battery;
 	psy_cfg_supply.num_supplicants = 1;
 
+	/*
+	 * The charger firmware sends periodic status notifications and
+	 * power_supply_changed() reports each one as a wakeup event, which
+	 * aborts suspend-to-idle within minutes.  Disable the wakeup source on
+	 * the battery supply only; the AC/USB/WLS supplies keep theirs because
+	 * a charger attach must still wake the system to start charging.  The
+	 * pmic_glink wakeup filter below gates those to offline attaches.
+	 * Applies to all qcom_battmgr variants; userspace can still override it
+	 * through the power/wakeup sysfs attribute of each supply.
+	 */
+	psy_cfg.no_wakeup_source = true;
+
 	mutex_init(&battmgr->lock);
 	spin_lock_init(&battmgr->response_lock);
 	init_completion(&battmgr->ack);
@@ -3420,6 +3466,22 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 						       battmgr);
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
+
+	/*
+	 * Let pmic_glink wake the system when a charger attach notification
+	 * arrives during suspend-to-idle, so the charger stack runs and
+	 * charging actually starts instead of the device sleeping until the
+	 * power key.  This marks the battmgr auxiliary device wakeup capable
+	 * for all qcom_battmgr variants (userspace can disable it via
+	 * /sys/.../power/wakeup); the filter restricts the wakeup to
+	 * USB/WLS property notifications while the corresponding supply is
+	 * still offline, so periodic PPS/telemetry updates are muted.
+	 */
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+	pmic_glink_client_set_wakeup_filter(battmgr->client,
+					    qcom_battmgr_is_charger_notification);
 
 	pmic_glink_client_register(battmgr->client);
 
