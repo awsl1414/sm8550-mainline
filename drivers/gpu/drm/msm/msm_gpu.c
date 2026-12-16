@@ -168,8 +168,10 @@ int msm_gpu_hw_init(struct msm_gpu *gpu)
 
 	disable_irq(gpu->irq);
 	ret = gpu->funcs->hw_init(gpu);
-	if (!ret)
+	if (!ret) {
 		gpu->needs_hw_init = false;
+		gpu->recover_failures = 0;
+	}
 	enable_irq(gpu->irq);
 
 	return ret;
@@ -435,7 +437,10 @@ find_submit(struct msm_ringbuffer *ring, uint32_t fence)
 	return NULL;
 }
 
+static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
+			  struct msm_gem_submit *submit);
 static void retire_submits(struct msm_gpu *gpu);
+static void fail_pending_submits(struct msm_gpu *gpu);
 
 static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **cmd)
 {
@@ -461,6 +466,8 @@ static void get_comm_cmdline(struct msm_gem_submit *submit, char **comm, char **
 	put_task_struct(task);
 }
 
+#define MSM_GPU_MAX_RECOVER_FAILURES 3
+
 static void recover_worker(struct kthread_work *work)
 {
 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, recover_work);
@@ -471,9 +478,13 @@ static void recover_worker(struct kthread_work *work)
 	char *comm = NULL, *cmd = NULL;
 	unsigned int noreclaim_flag;
 	struct task_struct *task;
-	int i;
+	bool hw_init_failed;
+	int i, ret;
 
 	mutex_lock(&gpu->lock);
+
+	hw_init_failed = gpu->needs_hw_init || gpu->hw_init_recovery_pending;
+	gpu->hw_init_recovery_pending = false;
 
 	DRM_DEV_ERROR(dev->dev, "%s: hangcheck recover!\n", gpu->name);
 
@@ -481,58 +492,94 @@ static void recover_worker(struct kthread_work *work)
 
 	/*
 	 * If the submit retired while we were waiting for the worker to run,
-	 * or waiting to acquire the gpu lock, then nothing more to do.
+	 * or waiting to acquire the gpu lock, then nothing more to do unless
+	 * hw_init previously failed and pending submits still need recovery.
 	 */
-	if (!submit)
+	if (!submit && !hw_init_failed)
 		goto out_unlock;
 
-	/* Increment the fault counts */
-	submit->queue->faults++;
+	if (!hw_init_failed) {
+		/* Increment the fault counts */
+		submit->queue->faults++;
 
-	task = get_pid_task(submit->pid, PIDTYPE_PID);
-	if (!task)
-		gpu->global_faults++;
-	else {
-		struct msm_gem_vm *vm = to_msm_vm(submit->vm);
+		task = get_pid_task(submit->pid, PIDTYPE_PID);
+		if (!task) {
+			gpu->global_faults++;
+		} else {
+			struct msm_gem_vm *vm = to_msm_vm(submit->vm);
 
-		vm->faults++;
+			vm->faults++;
 
-		/*
-		 * If userspace has opted-in to VM_BIND (and therefore userspace
-		 * management of the VM), faults mark the VM as unusable. This
-		 * matches vulkan expectations (vulkan is the main target for
-		 * VM_BIND).
-		 */
-		if (!vm->managed)
-			msm_gem_vm_unusable(submit->vm);
+			/*
+			 * If userspace has opted-in to VM_BIND (and therefore userspace
+			 * management of the VM), faults mark the VM as unusable. This
+			 * matches vulkan expectations (vulkan is the main target for
+			 * VM_BIND).
+			 */
+			if (!vm->managed)
+				msm_gem_vm_unusable(submit->vm);
 
-		put_task_struct(task);
-	}
+			put_task_struct(task);
+		}
 
-	noreclaim_flag = memalloc_noreclaim_save();
+		noreclaim_flag = memalloc_noreclaim_save();
 
-	get_comm_cmdline(submit, &comm, &cmd);
+		get_comm_cmdline(submit, &comm, &cmd);
 
-	if (comm && cmd) {
-		DRM_DEV_ERROR(dev->dev, "%s: offending task: %s (%s)\n",
-			      gpu->name, comm, cmd);
+		if (comm && cmd) {
+			DRM_DEV_ERROR(dev->dev, "%s: offending task: %s (%s)\n",
+				      gpu->name, comm, cmd);
 
-		msm_rd_dump_submit(priv->hangrd, submit,
-				   "offending task: %s (%s)", comm, cmd);
+			msm_rd_dump_submit(priv->hangrd, submit,
+					   "offending task: %s (%s)", comm, cmd);
+		} else {
+			DRM_DEV_ERROR(dev->dev, "%s: offending task: unknown\n",
+				      gpu->name);
+
+			msm_rd_dump_submit(priv->hangrd, submit, NULL);
+		}
 	} else {
-		DRM_DEV_ERROR(dev->dev, "%s: offending task: unknown\n", gpu->name);
-
-		msm_rd_dump_submit(priv->hangrd, submit, NULL);
+		/*
+		 * This recovery was triggered because a previous hw_init (or
+		 * runtime resume) failed, not because a submit hung.  Do not
+		 * blame the pending submit or capture crashstate while the GPU
+		 * may not be powered/initialized.
+		 */
+		DRM_DEV_ERROR(dev->dev,
+			      "%s: retrying recovery after failed hw_init\n",
+			      gpu->name);
 	}
 
-	/* Record the crash state */
-	pm_runtime_get_sync(&gpu->pdev->dev);
-	msm_gpu_crashstate_capture(gpu, submit, NULL, comm, cmd);
+	/*
+	 * Hold a runtime PM reference for crashstate capture and recovery.
+	 * a6xx_recover()/a8xx_recover() drop and reacquire this reference
+	 * around their runtime suspend/resume cycle, so it must be held even
+	 * when there is no crashstate to capture.
+	 */
+	ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	if (ret) {
+		DRM_DEV_ERROR(dev->dev,
+			      "%s: runtime resume failed during recovery: %d\n",
+			      gpu->name, ret);
+		/* pm_runtime_get_sync() still took a usage reference */
+		pm_runtime_put_noidle(&gpu->pdev->dev);
+		if (!hw_init_failed) {
+			memalloc_noreclaim_restore(noreclaim_flag);
+			kfree(cmd);
+			kfree(comm);
+		}
+		gpu->recover_failures++;
+		goto recover_failed;
+	}
 
-	memalloc_noreclaim_restore(noreclaim_flag);
+	if (!hw_init_failed) {
+		msm_gpu_crashstate_capture(gpu, submit, NULL, comm, cmd);
 
-	kfree(cmd);
-	kfree(comm);
+		memalloc_noreclaim_restore(noreclaim_flag);
+
+		kfree(cmd);
+		kfree(comm);
+	}
 
 	/*
 	 * Update all the rings with the latest and greatest fence.. this
@@ -541,24 +588,45 @@ static void recover_worker(struct kthread_work *work)
 	 */
 	for (i = 0; i < gpu->nr_rings; i++) {
 		struct msm_ringbuffer *ring = gpu->rb[i];
-
 		uint32_t fence = ring->memptrs->fence;
 
 		/*
 		 * For the current (faulting?) ring/submit advance the fence by
-		 * one more to clear the faulting submit
+		 * one more to clear the faulting submit, unless hw_init never
+		 * ran (GMU init failure rather than a bad userspace submit).
 		 */
-		if (ring == cur_ring)
-			ring->memptrs->fence = ++fence;
+		if (ring == cur_ring && !hw_init_failed)
+			fence = ++ring->memptrs->fence;
 
 		msm_update_fence(ring->fctx, fence);
 	}
 
 	priv->disable_err_irq = false;
 
+	if (gpu->recover_failures >= MSM_GPU_MAX_RECOVER_FAILURES) {
+		DRM_DEV_ERROR(dev->dev,
+			      "%s: recovery failed %u times, not retrying\n",
+			      gpu->name, gpu->recover_failures);
+		goto recover_failed_with_runtime;
+	}
+
 	gpu->funcs->recover(gpu);
 
-	/* retire completed submits, plus the one that hung: */
+	if (gpu->needs_hw_init) {
+		gpu->recover_failures++;
+		DRM_DEV_ERROR(dev->dev,
+			      "%s: hw_init still failing after recovery (attempt %u/%u)\n",
+			      gpu->name, gpu->recover_failures,
+			      MSM_GPU_MAX_RECOVER_FAILURES);
+		goto recover_failed_with_runtime;
+	}
+
+	/*
+	 * Recovery succeeded: retire signaled/completed submits (including
+	 * the one that hung, if any) before replaying the remaining ones so
+	 * we never resubmit commands that already completed on hardware.
+	 */
+	gpu->recover_failures = 0;
 	retire_submits(gpu);
 
 	/*
@@ -583,6 +651,19 @@ static void recover_worker(struct kthread_work *work)
 	}
 
 	pm_runtime_put(&gpu->pdev->dev);
+	goto out_unlock;
+
+recover_failed_with_runtime:
+	pm_runtime_put(&gpu->pdev->dev);
+
+recover_failed:
+	/*
+	 * Recovery is permanently failing.  Do not fake fence completion:
+	 * error the fences of submits that never ran, mark their VMs
+	 * unusable, and let retire_submit() release the scheduler and
+	 * userspace resources without advancing the ring fence.
+	 */
+	fail_pending_submits(gpu);
 
 out_unlock:
 	mutex_unlock(&gpu->lock);
@@ -802,7 +883,7 @@ static void retire_submits(struct msm_gpu *gpu)
 
 			spin_lock_irqsave(&ring->submit_lock, flags);
 			submit = list_first_entry_or_null(&ring->submits,
-					struct msm_gem_submit, node);
+							  struct msm_gem_submit, node);
 			spin_unlock_irqrestore(&ring->submit_lock, flags);
 
 			/*
@@ -819,6 +900,46 @@ static void retire_submits(struct msm_gpu *gpu)
 	}
 
 	wake_up_all(&gpu->retire_event);
+}
+
+/*
+ * Recovery permanently failed: fail pending submits instead of pretending
+ * they completed.  Unsignaled hw_fences get an error before being signaled
+ * (so the DRM scheduler and userspace see the failure), the associated VMs
+ * are marked unusable, and the ring fence is left untouched.
+ */
+static void fail_pending_submits(struct msm_gpu *gpu)
+{
+	int i;
+
+	for (i = 0; i < gpu->nr_rings; i++) {
+		struct msm_ringbuffer *ring = gpu->rb[i];
+
+		while (true) {
+			struct msm_gem_submit *submit;
+			struct msm_gem_vm *vm;
+			unsigned long flags;
+
+			spin_lock_irqsave(&ring->submit_lock, flags);
+			submit = list_first_entry_or_null(&ring->submits,
+							  struct msm_gem_submit, node);
+			spin_unlock_irqrestore(&ring->submit_lock, flags);
+
+			if (!submit)
+				break;
+
+			vm = to_msm_vm(submit->vm);
+			if (!vm->unusable)
+				msm_gem_vm_unusable(submit->vm);
+
+			if (!dma_fence_is_signaled(submit->hw_fence)) {
+				dma_fence_set_error(submit->hw_fence, -ECANCELED);
+				dma_fence_signal(submit->hw_fence);
+			}
+
+			retire_submit(gpu, ring, submit);
+		}
+	}
 }
 
 static void capture_deferred_fault(struct msm_gpu *gpu)
@@ -867,12 +988,16 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 {
 	struct msm_ringbuffer *ring = submit->ring;
 	unsigned long flags;
+	int ret;
 
 	WARN_ON(!mutex_is_locked(&gpu->lock));
 
 	pm_runtime_get_sync(&gpu->pdev->dev);
 
-	msm_gpu_hw_init(gpu);
+	if (gpu->hw_init_recovery_pending)
+		ret = -EAGAIN;
+	else
+		ret = msm_gpu_hw_init(gpu);
 
 	submit->seqno = submit->hw_fence->seqno;
 
@@ -895,8 +1020,24 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 	gpu->active_submits++;
 	mutex_unlock(&gpu->active_lock);
 
-	gpu->funcs->submit(gpu, submit);
-	submit->ring->cur_ctx_seqno = submit->queue->ctx->seqno;
+	if (ret) {
+		/*
+		 * Do not write the ring or kick the GPU while hw_init failed.
+		 * Leave the submit queued so recover_worker() can replay it
+		 * after a successful recovery or fail its fence if recovery
+		 * permanently fails.  Recovery is never run inline here: a
+		 * pending recover_work could otherwise misattribute the
+		 * freshly submitted job as a new hang.
+		 */
+		gpu->hw_init_recovery_pending = true;
+		DRM_DEV_ERROR(gpu->dev->dev,
+			      "%s: hw_init failed (%d), deferring to recovery worker\n",
+			      gpu->name, ret);
+		kthread_queue_work(gpu->worker, &gpu->recover_work);
+	} else {
+		gpu->funcs->submit(gpu, submit);
+		submit->ring->cur_ctx_seqno = submit->queue->ctx->seqno;
+	}
 
 	pm_runtime_put(&gpu->pdev->dev);
 	hangcheck_timer_reset(gpu);
