@@ -24,6 +24,7 @@
 #include <linux/seq_file.h>
 #include <linux/poll.h>
 #include <linux/power_supply.h>
+#include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of_irq.h>
 #include <linux/unaligned.h>
@@ -37,6 +38,7 @@
 
 static int32_t nvt_ts_suspend(struct device *dev);
 static int32_t nvt_ts_resume(struct device *dev);
+static int nvt_ts_rails_set(struct nvt_ts_data *ts, bool enable);
 static void nvt_irq_enable(bool enable);
 struct nvt_ts_data *ts;
 
@@ -1584,6 +1586,32 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->client = client;
 	spi_set_drvdata(client, ts);
 
+	/*
+	 * VDD/VDDIO are shared with the nanosic keyboard MCU and are left on by
+	 * the bootloader.  Hold them for the lifetime of the driver so they can
+	 * be released across system sleep.
+	 */
+	ts->vdd = devm_regulator_get_optional(&client->dev, "vdd");
+	if (IS_ERR(ts->vdd)) {
+		ret = PTR_ERR(ts->vdd);
+		if (ret != -ENODEV) {
+			NVT_ERR("failed to get vdd regulator: %d\n", ret);
+			ts->vdd = NULL;
+			goto err_ckeck_full_duplex;
+		}
+		ts->vdd = NULL;
+	}
+	ts->vddio = devm_regulator_get_optional(&client->dev, "vddio");
+	if (IS_ERR(ts->vddio)) {
+		ret = PTR_ERR(ts->vddio);
+		if (ret != -ENODEV) {
+			NVT_ERR("failed to get vddio regulator: %d\n", ret);
+			ts->vddio = NULL;
+			goto err_ckeck_full_duplex;
+		}
+		ts->vddio = NULL;
+	}
+
 	//---prepare for spi parameter---
 	if (ts->client->controller->flags & SPI_CONTROLLER_HALF_DUPLEX) {
 		NVT_ERR("Full duplex not supported by master\n");
@@ -1739,6 +1767,14 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		goto err_create_thp_proc;
 	}
 
+	/*
+	 * Hold the rails now that probe cannot defer anymore, so the release in
+	 * nvt_ts_suspend() is balanced.
+	 */
+	ret = nvt_ts_rails_set(ts, true);
+	if (ret)
+		goto err_create_thp_proc;
+
 	bTouchIsAwake = 1;
 	NVT_LOG("end\n");
 
@@ -1816,6 +1852,7 @@ static void nvt_ts_remove(struct spi_device *client)
 	NVT_LOG("Removing driver...\n");
 
 	bTouchIsAwake = 0;
+	nvt_ts_rails_set(ts, false);
 	WRITE_ONCE(ts->thp_capture_enabled, false);
 	wake_up_interruptible(&ts->thp_stream_wait);
 	proc_remove(ts->thp_status_proc);
@@ -1897,6 +1934,51 @@ static void nvt_ts_shutdown(struct spi_device *client)
 #endif
 }
 
+/*
+ * Keep the shared VDD/VDDIO rails balanced.  The rails are held while the
+ * device probes/resumes and released in nvt_ts_suspend(), which is also called
+ * from the panel follower's unpreparing callback.
+ */
+static int nvt_ts_rails_set(struct nvt_ts_data *ts, bool enable)
+{
+	int ret;
+
+	if (enable) {
+		if (ts->rails_enabled)
+			return 0;
+		if (ts->vddio) {
+			ret = regulator_enable(ts->vddio);
+			if (ret) {
+				NVT_ERR("failed to enable vddio: %d\n", ret);
+				return ret;
+			}
+		}
+		if (ts->vdd) {
+			ret = regulator_enable(ts->vdd);
+			if (ret) {
+				NVT_ERR("failed to enable vdd: %d\n", ret);
+				if (ts->vddio)
+					regulator_disable(ts->vddio);
+				return ret;
+			}
+		}
+		usleep_range(10000, 11000);
+		ts->rails_enabled = true;
+		return 0;
+	}
+
+	if (!ts->rails_enabled)
+		return 0;
+
+	if (ts->vdd)
+		regulator_disable(ts->vdd);
+	if (ts->vddio)
+		regulator_disable(ts->vddio);
+	ts->rails_enabled = false;
+
+	return 0;
+}
+
 /*******************************************************
 Description:
 	Novatek touchscreen driver suspend function.
@@ -1931,6 +2013,13 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	else
 		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
 
+	/*
+	 * Release the shared rails; if the keyboard MCU has released them too,
+	 * this cuts VDD/VDDIO for system sleep.  The controller is fully
+	 * re-initialised in nvt_ts_resume().
+	 */
+	nvt_ts_rails_set(ts, false);
+
 	NVT_LOG("end\n");
 	pm_relax(dev);
 
@@ -1950,6 +2039,10 @@ static int32_t nvt_ts_resume(struct device *dev)
 		NVT_LOG("Touch is already resume\n");
 		return 0;
 	}
+
+	/* Rails were cut in suspend, so bring them back before anything else. */
+	if (nvt_ts_rails_set(ts, true))
+		return -EIO;
 
 	if (ts->fw_name == NULL) {
 		NVT_ERR("fw has not been loaded and cannot be resume!\n");
