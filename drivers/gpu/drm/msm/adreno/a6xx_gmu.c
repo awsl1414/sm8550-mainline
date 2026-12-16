@@ -1348,6 +1348,15 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Set the bus quota to a reasonable value for boot */
 	a6xx_gmu_set_initial_bw(gpu, gmu);
 
+	/*
+	 * GMU2HOST_INTR_MASK resets to 0 when the GMU powers down.  Mask the
+	 * HFI interrupt line before booting so a stale or lazy HFI interrupt
+	 * cannot race with the initial frequency setup and GPU_SET OOB
+	 * polling; the mask is narrowed to A6XX_HFI_IRQ_MASK after a
+	 * successful boot below.
+	 */
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~0);
+
 	/* Enable the GMU interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, ~0);
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_MASK, ~A6XX_GMU_IRQ_MASK);
