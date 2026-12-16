@@ -401,6 +401,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+	bool coredump_timeout = false;
 	int ret;
 	u32 val;
 	int request, ack;
@@ -444,16 +445,28 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 
 		/* We may timeout because the GMU is temporarily wedged from
 		 * pending faults from the GPU and we are taking a devcoredump.
-		 * Wait until the MMU is resumed and try again.
+		 * Wait until the MMU is resumed and try again.  Keep a bounded
+		 * safety net so a lost completion cannot hang the caller forever.
 		 */
-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
+		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+						 msecs_to_jiffies(2000))) {
+			coredump_timeout = true;
+			break;
+		}
 	} while (true);
 
-	if (ret)
-		DRM_DEV_ERROR(gmu->dev,
-			"Timeout waiting for GMU OOB set %s: 0x%x\n",
-				a6xx_gmu_oob_bits[state].name,
-				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+	if (ret) {
+		if (coredump_timeout)
+			DRM_DEV_ERROR(gmu->dev,
+				      "Timeout waiting for fault coredump completion while setting GMU OOB %s: 0x%x\n",
+				      a6xx_gmu_oob_bits[state].name,
+				      gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+		else
+			DRM_DEV_ERROR(gmu->dev,
+				      "Timeout waiting for GMU OOB set %s: 0x%x\n",
+				      a6xx_gmu_oob_bits[state].name,
+				      gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+	}
 
 	/* Clear the acknowledge interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);

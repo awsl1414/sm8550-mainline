@@ -590,42 +590,92 @@ out_unlock:
 	msm_gpu_retire(gpu);
 }
 
-void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info)
+static void msm_gpu_fault_crashstate_capture_locked(struct msm_gpu *gpu,
+						    struct msm_gpu_fault_info *fault_info)
 {
 	struct msm_gem_submit *submit;
 	struct msm_ringbuffer *cur_ring = gpu->funcs->active_ring(gpu);
 	char *comm = NULL, *cmd = NULL;
 	unsigned int noreclaim_flag;
-
-	mutex_lock(&gpu->lock);
+	int ret;
 
 	submit = find_submit(cur_ring, cur_ring->memptrs->fence + 1);
 	if (submit && submit->fault_dumped)
-		goto resume_smmu;
+		return;
 
 	noreclaim_flag = memalloc_noreclaim_save();
 
-	if (submit) {
+	if (submit)
 		get_comm_cmdline(submit, &comm, &cmd);
 
-		/*
-		 * When we get GPU iova faults, we can get 1000s of them,
-		 * but we really only want to log the first one.
-		 */
-		submit->fault_dumped = true;
-	}
-
 	/* Record the crash state */
-	pm_runtime_get_sync(&gpu->pdev->dev);
-	msm_gpu_crashstate_capture(gpu, submit, fault_info, comm, cmd);
-	pm_runtime_put_sync(&gpu->pdev->dev);
+	ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	if (ret) {
+		DRM_DEV_ERROR(&gpu->pdev->dev,
+			      "%s: runtime resume failed during fault capture: %d\n",
+			      gpu->name, ret);
+		/* pm_runtime_get_sync() still took a usage reference */
+		pm_runtime_put_noidle(&gpu->pdev->dev);
+	} else {
+		if (submit) {
+			/*
+			 * When we get GPU iova faults, we can get 1000s of them,
+			 * but we really only want to log the first one.
+			 */
+			submit->fault_dumped = true;
+		}
+
+		msm_gpu_crashstate_capture(gpu, submit, fault_info, comm, cmd);
+		pm_runtime_put_sync(&gpu->pdev->dev);
+	}
 
 	memalloc_noreclaim_restore(noreclaim_flag);
 
 	kfree(cmd);
 	kfree(comm);
+}
 
-resume_smmu:
+void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info)
+{
+	unsigned long flags;
+	bool already_pending = false;
+
+	/*
+	 * Do not block on gpu->lock here: recovery and hw_init paths hold it
+	 * while waiting on fault_coredump_done inside GMU/HFI helpers, so
+	 * blocking would recreate the AB-BA deadlock.  Defer the capture to
+	 * the GPU worker instead and warn, since only one pending fault can
+	 * be recorded and non-duplicate fault details may be dropped if
+	 * another fault arrives before the worker runs.
+	 */
+	if (!mutex_trylock(&gpu->lock)) {
+		spin_lock_irqsave(&gpu->fault_capture_lock, flags);
+		if (!gpu->fault_capture_pending) {
+			if (fault_info)
+				gpu->pending_fault_info = *fault_info;
+			else
+				memset(&gpu->pending_fault_info, 0,
+				       sizeof(gpu->pending_fault_info));
+			gpu->fault_capture_pending = true;
+		} else {
+			already_pending = true;
+		}
+		spin_unlock_irqrestore(&gpu->fault_capture_lock, flags);
+
+		if (already_pending)
+			dev_warn_ratelimited(&gpu->pdev->dev,
+					     "%s: GPU lock busy, fault coredump already pending; dropping additional fault details\n",
+					     gpu->name);
+		else
+			dev_warn_ratelimited(&gpu->pdev->dev,
+					     "%s: GPU lock busy, deferring fault crashstate capture\n",
+					     gpu->name);
+
+		kthread_queue_work(gpu->worker, &gpu->retire_work);
+		return;
+	}
+
+	msm_gpu_fault_crashstate_capture_locked(gpu, fault_info);
 	mutex_unlock(&gpu->lock);
 }
 
@@ -771,10 +821,33 @@ static void retire_submits(struct msm_gpu *gpu)
 	wake_up_all(&gpu->retire_event);
 }
 
+static void capture_deferred_fault(struct msm_gpu *gpu)
+{
+	struct msm_gpu_fault_info fault_info;
+	unsigned long flags;
+	bool pending;
+
+	spin_lock_irqsave(&gpu->fault_capture_lock, flags);
+	pending = gpu->fault_capture_pending;
+	if (pending) {
+		fault_info = gpu->pending_fault_info;
+		gpu->fault_capture_pending = false;
+	}
+	spin_unlock_irqrestore(&gpu->fault_capture_lock, flags);
+
+	if (!pending)
+		return;
+
+	mutex_lock(&gpu->lock);
+	msm_gpu_fault_crashstate_capture_locked(gpu, &fault_info);
+	mutex_unlock(&gpu->lock);
+}
+
 static void retire_worker(struct kthread_work *work)
 {
 	struct msm_gpu *gpu = container_of(work, struct msm_gpu, retire_work);
 
+	capture_deferred_fault(gpu);
 	retire_submits(gpu);
 }
 
@@ -909,6 +982,7 @@ int msm_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 
 	mutex_init(&gpu->active_lock);
 	mutex_init(&gpu->lock);
+	spin_lock_init(&gpu->fault_capture_lock);
 	init_waitqueue_head(&gpu->retire_event);
 	kthread_init_work(&gpu->retire_work, retire_worker);
 	kthread_init_work(&gpu->recover_work, recover_worker);

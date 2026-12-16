@@ -212,6 +212,11 @@ struct msm_gpu {
 	/* does gpu need hw_init? */
 	bool needs_hw_init;
 
+	/* spinlock protects deferred fault crashstate capture state */
+	spinlock_t fault_capture_lock;
+	struct msm_gpu_fault_info pending_fault_info;
+	bool fault_capture_pending;
+
 	/**
 	 * global_faults: number of GPU hangs not attributed to a particular
 	 * address space
