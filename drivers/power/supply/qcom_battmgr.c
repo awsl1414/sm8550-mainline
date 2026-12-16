@@ -462,6 +462,10 @@ struct qcom_battmgr {
 	struct delayed_work charge_ctrl_work;
 	/* Serializes software thresholds and charger inhibit state. */
 	struct mutex charge_ctrl_lock;
+	struct nvmem_cell *charge_limit_en_cell;
+	struct nvmem_cell *charge_limit_end_cell;
+	struct nvmem_cell *charge_limit_delta_cell;
+	bool charge_ctrl_persist;
 
 	struct work_struct enable_work;
 
@@ -1409,6 +1413,161 @@ static void qcom_battmgr_xiaomi_schedule_charge_ctrl(struct qcom_battmgr *battmg
 		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, 0);
 }
 
+static int qcom_battmgr_nvmem_read_u8(struct nvmem_cell *cell, u8 *value)
+{
+	void *buf;
+	size_t len;
+
+	buf = nvmem_cell_read(cell, &len);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+	if (len != sizeof(*value)) {
+		kfree(buf);
+		return -EINVAL;
+	}
+
+	*value = *(u8 *)buf;
+	kfree(buf);
+	return 0;
+}
+
+static int qcom_battmgr_nvmem_write_u8(struct nvmem_cell *cell, u8 value)
+{
+	int ret;
+
+	ret = nvmem_cell_write(cell, &value, sizeof(value));
+	if (ret < 0)
+		return ret;
+
+	return ret == sizeof(value) ? 0 : -EIO;
+}
+
+static void qcom_battmgr_xiaomi_load_charge_thresholds(struct qcom_battmgr *battmgr)
+{
+	unsigned int start;
+	u8 en, end, delta;
+	int ret;
+
+	if (!battmgr->charge_ctrl_persist)
+		return;
+
+	ret = qcom_battmgr_nvmem_read_u8(battmgr->charge_limit_en_cell, &en);
+	if (ret)
+		goto invalid;
+	if (!en)
+		return;
+
+	ret = qcom_battmgr_nvmem_read_u8(battmgr->charge_limit_end_cell, &end);
+	if (ret)
+		goto invalid;
+	ret = qcom_battmgr_nvmem_read_u8(battmgr->charge_limit_delta_cell, &delta);
+	if (ret)
+		goto invalid;
+
+	if (!delta || delta >= end || end < CHARGE_CTRL_END_THR_MIN ||
+	    end > CHARGE_CTRL_END_THR_MAX) {
+		ret = -EINVAL;
+		goto invalid;
+	}
+
+	start = end - delta;
+	if (start < CHARGE_CTRL_START_THR_MIN || start > CHARGE_CTRL_START_THR_MAX ||
+	    start >= end) {
+		ret = -EINVAL;
+		goto invalid;
+	}
+
+	battmgr->charge_ctrl_start = start;
+	battmgr->charge_ctrl_end = end;
+	dev_info(battmgr->dev, "restored charge thresholds %u-%u%%\n", start, end);
+	return;
+
+invalid:
+	dev_warn(battmgr->dev, "ignoring invalid persisted charge thresholds: %d\n", ret);
+}
+
+static void qcom_battmgr_xiaomi_save_charge_thresholds(struct qcom_battmgr *battmgr,
+						       unsigned int start, unsigned int end)
+{
+	u8 value;
+	int ret;
+
+	if (!battmgr->charge_ctrl_persist)
+		return;
+
+	/*
+	 * Invalidate the record first so a partial update cannot be restored
+	 * as a valid threshold pair.
+	 */
+	value = 0;
+	ret = qcom_battmgr_nvmem_write_u8(battmgr->charge_limit_en_cell, value);
+	if (ret)
+		goto err;
+	if (end == CHARGE_CTRL_END_THR_MAX)
+		return;
+
+	if (start >= end) {
+		ret = -EINVAL;
+		goto err;
+	}
+
+	value = end;
+	ret = qcom_battmgr_nvmem_write_u8(battmgr->charge_limit_end_cell, value);
+	if (ret)
+		goto err;
+	value = end - start;
+	ret = qcom_battmgr_nvmem_write_u8(battmgr->charge_limit_delta_cell, value);
+	if (ret)
+		goto err;
+	value = 1;
+	ret = qcom_battmgr_nvmem_write_u8(battmgr->charge_limit_en_cell, value);
+	if (ret)
+		goto err;
+	return;
+
+err:
+	dev_warn_ratelimited(battmgr->dev,
+			     "failed to persist charge thresholds: %d\n", ret);
+}
+
+static int qcom_battmgr_xiaomi_init_charge_threshold_persistence(struct qcom_battmgr *battmgr)
+{
+	struct device *nvmem_dev = battmgr->dev->parent;
+	struct nvmem_cell *cell;
+
+	cell = devm_nvmem_cell_get(nvmem_dev, "charge_limit_en");
+	if (IS_ERR(cell)) {
+		if (PTR_ERR(cell) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		goto unavailable;
+	}
+	battmgr->charge_limit_en_cell = cell;
+
+	cell = devm_nvmem_cell_get(nvmem_dev, "charge_limit_end");
+	if (IS_ERR(cell)) {
+		if (PTR_ERR(cell) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		goto unavailable;
+	}
+	battmgr->charge_limit_end_cell = cell;
+
+	cell = devm_nvmem_cell_get(nvmem_dev, "charge_limit_delta");
+	if (IS_ERR(cell)) {
+		if (PTR_ERR(cell) == -EPROBE_DEFER)
+			return -EPROBE_DEFER;
+		goto unavailable;
+	}
+	battmgr->charge_limit_delta_cell = cell;
+	battmgr->charge_ctrl_persist = true;
+	qcom_battmgr_xiaomi_load_charge_thresholds(battmgr);
+	return 0;
+
+unavailable:
+	dev_dbg(nvmem_dev, "charge threshold persistence unavailable: %ld\n",
+		PTR_ERR(cell));
+	return 0;
+}
+
 static int qcom_battmgr_xiaomi_set_charge_threshold(struct qcom_battmgr *battmgr,
 						    enum power_supply_property psp, int threshold)
 {
@@ -1450,6 +1609,7 @@ static int qcom_battmgr_xiaomi_set_charge_threshold(struct qcom_battmgr *battmgr
 	battmgr->charge_ctrl_hold = hold;
 	battmgr->charge_ctrl_start = start;
 	WRITE_ONCE(battmgr->charge_ctrl_end, end);
+	qcom_battmgr_xiaomi_save_charge_thresholds(battmgr, start, end);
 	if (qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr))
 		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, delay);
 	else
@@ -3046,6 +3206,10 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->charge_ctrl_end = CHARGE_CTRL_END_THR_MAX;
 		battmgr->charge_inhibit = QCOM_BATTMGR_INHIBIT_UNKNOWN;
 		battmgr->charge_ctrl_next_notification = jiffies;
+		ret = qcom_battmgr_xiaomi_init_charge_threshold_persistence(battmgr);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to init charge threshold persistence\n");
 	} else {
 		ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
 		if (ret < 0)
