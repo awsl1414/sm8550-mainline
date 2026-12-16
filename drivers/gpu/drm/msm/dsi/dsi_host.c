@@ -2639,14 +2639,26 @@ int msm_dsi_host_seamless_mode_set(struct mipi_dsi_host *host,
 	/* Ensure timing DB is enabled before updating the shadow registers. */
 	wmb();
 	dsi_timing_setup(msm_host, mode, is_bonded_dsi);
-	/* The downstream timing helper flushes each host immediately. */
-	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
 	drm_mode_copy(msm_host->mode, mode);
 
 out_unlock:
 	mutex_unlock(&msm_host->dev_mutex);
 
 	return ret;
+}
+
+void msm_dsi_host_seamless_timing_flush(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	/*
+	 * Latch the timing shadow registers programmed by
+	 * msm_dsi_host_seamless_mode_set() at the next VSYNC. This is
+	 * deferred until the seamless kickoff window so DSI and DPU timing
+	 * latch together. Host state was already validated when the timing
+	 * was programmed, so this write cannot fail.
+	 */
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
 }
 
 int msm_dsi_host_timing_db_update(struct mipi_dsi_host *host, bool enable)

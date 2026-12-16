@@ -530,6 +530,21 @@ void msm_dsi_manager_seamless_begin(struct msm_dsi *msm_dsi)
 		panel->funcs->seamless_mode_begin(panel);
 }
 
+void msm_dsi_manager_seamless_timing_flush(struct msm_dsi *msm_dsi)
+{
+	struct msm_dsi *other_dsi;
+
+	if (!msm_dsi || !msm_dsi->host || !IS_BONDED_DSI() ||
+	    !IS_MASTER_DSI_LINK(msm_dsi->id))
+		return;
+
+	msm_dsi_host_seamless_timing_flush(msm_dsi->host);
+
+	other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	if (other_dsi && other_dsi->host)
+		msm_dsi_host_seamless_timing_flush(other_dsi->host);
+}
+
 void msm_dsi_manager_seamless_pre_kickoff(struct msm_dsi *msm_dsi,
 					  const struct drm_display_mode *old_mode,
 					  const struct drm_display_mode *new_mode)

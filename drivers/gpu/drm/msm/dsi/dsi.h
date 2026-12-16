@@ -81,6 +81,7 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 int msm_dsi_host_seamless_mode_set(struct mipi_dsi_host *host,
 				   const struct drm_display_mode *mode,
 				   bool is_bonded_dsi);
+void msm_dsi_host_seamless_timing_flush(struct mipi_dsi_host *host);
 int msm_dsi_host_timing_db_update(struct mipi_dsi_host *host, bool enable);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode);
@@ -135,6 +136,7 @@ int msm_dsi_manager_seamless_mode_set(struct msm_dsi *msm_dsi,
 				      const struct drm_display_mode *old_mode,
 				      const struct drm_display_mode *new_mode);
 void msm_dsi_manager_seamless_begin(struct msm_dsi *msm_dsi);
+void msm_dsi_manager_seamless_timing_flush(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_seamless_pre_kickoff(struct msm_dsi *msm_dsi,
 					  const struct drm_display_mode *old_mode,
 					  const struct drm_display_mode *new_mode);

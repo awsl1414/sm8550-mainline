@@ -528,6 +528,17 @@ static void dpu_kms_prepare_commit(struct msm_kms *kms,
 		if (!cstate->seamless_mode_changed || new_crtc_state->mode_changed)
 			continue;
 
+		/*
+		 * dpu_kms_check_seamless_mode_changed() only sets
+		 * seamless_mode_changed for an active CRTC with exactly one
+		 * encoder (the bonded DSI master), so this loop is guaranteed to
+		 * find it.
+		 *
+		 * Program the double-buffered DSI timing (TIMING_DB_MODE=1 and the
+		 * timing shadow registers) here while failures can still abort the
+		 * seamless path. The final TIMING_FLUSH is deferred until
+		 * dpu_encoder_seamless_kickoff_pre() has reached the active window.
+		 */
 		drm_for_each_encoder_mask(encoder, crtc->dev,
 					  new_crtc_state->encoder_mask) {
 			int ret = dpu_encoder_prepare_seamless_mode(
@@ -537,6 +548,7 @@ static void dpu_kms_prepare_commit(struct msm_kms *kms,
 				DPU_ERROR("failed to prepare seamless mode on encoder %u: %d\n",
 					  encoder->base.id, ret);
 				cstate->seamless_mode_changed = false;
+				cstate->seamless_mode_prepared = false;
 				break;
 			}
 
@@ -556,14 +568,6 @@ static void dpu_kms_flush_commit(struct msm_kms *kms, unsigned crtc_mask)
 
 		if (!crtc->state->active)
 			continue;
-
-		if (cstate->seamless_mode_prepared) {
-			drm_for_each_encoder_mask(encoder, crtc->dev,
-						  crtc->state->encoder_mask)
-				dpu_encoder_seamless_pre_kickoff(encoder,
-						&cstate->seamless_old_mode,
-						&crtc->state->adjusted_mode);
-		}
 
 		trace_dpu_kms_commit(DRMID(crtc));
 		dpu_crtc_commit_kickoff(crtc);
