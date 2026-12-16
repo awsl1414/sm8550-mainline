@@ -22,6 +22,8 @@
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
+#include <linux/pm.h>
+#include <linux/suspend.h>
 
 #include <linux/rpmsg/qcom_glink.h>
 
@@ -45,6 +47,9 @@ struct qcom_glink_smem {
 	struct mbox_chan *mbox_chan;
 
 	u32 remote_pid;
+
+	struct notifier_block pm_nb;
+	bool wake_armed;
 };
 
 struct glink_smem_pipe {
@@ -224,6 +229,49 @@ static void qcom_glink_smem_release(struct device *dev)
 	kfree(smem);
 }
 
+/*
+ * Edge opted in with "qcom,wakeup-source": arm its IPC interrupt as a system
+ * wakeup source across suspend, so messages from the remote processor (a
+ * charger attach, for instance) are taken as wakeups in the hard IRQ and
+ * abort suspend-to-idle.  Reporting them from the RX callback is too late:
+ * the callback can run in ksoftirqd after s2idle has already gone back to
+ * sleep.
+ *
+ * Note that the GLINK IPC IRQ is shared by every endpoint/channel on the edge
+ * and there is no per-endpoint message filter at this layer, so the DT opt-in
+ * arms the whole edge.  Boards that put periodic traffic on the same edge
+ * should only enable it after checking that the traffic is not a wakeup
+ * source they want to ignore.
+ */
+static int qcom_glink_smem_pm_notifier(struct notifier_block *nb,
+				       unsigned long event, void *unused)
+{
+	struct qcom_glink_smem *smem = container_of(nb, struct qcom_glink_smem, pm_nb);
+	int ret;
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		if (smem->wake_armed)
+			break;
+		ret = enable_irq_wake(smem->irq);
+		if (ret)
+			dev_warn_ratelimited(&smem->dev,
+					     "failed to enable IRQ wake: %d\n",
+					     ret);
+		else
+			smem->wake_armed = true;
+		break;
+	case PM_POST_SUSPEND:
+		if (smem->wake_armed) {
+			disable_irq_wake(smem->irq);
+			smem->wake_armed = false;
+		}
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
 struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 						 struct device_node *node)
 {
@@ -355,7 +403,25 @@ struct qcom_glink_smem *qcom_glink_smem_register(struct device *parent,
 
 	enable_irq(smem->irq);
 
+	if (of_property_read_bool(node, "qcom,wakeup-source")) {
+		smem->pm_nb.notifier_call = qcom_glink_smem_pm_notifier;
+		ret = register_pm_notifier(&smem->pm_nb);
+		if (ret) {
+			dev_err(dev, "failed to register PM notifier: %d\n", ret);
+			smem->pm_nb.notifier_call = NULL;
+			goto err_unregister_glink;
+		}
+	}
+
 	return smem;
+
+err_unregister_glink:
+	disable_irq(smem->irq);
+	qcom_glink_native_remove(glink);
+	mbox_free_channel(smem->mbox_chan);
+	device_unregister(dev);
+
+	return ERR_PTR(ret);
 
 err_free_mbox:
 	mbox_free_channel(smem->mbox_chan);
@@ -370,6 +436,14 @@ EXPORT_SYMBOL_GPL(qcom_glink_smem_register);
 void qcom_glink_smem_unregister(struct qcom_glink_smem *smem)
 {
 	struct qcom_glink *glink = smem->glink;
+
+	if (smem->pm_nb.notifier_call)
+		unregister_pm_notifier(&smem->pm_nb);
+
+	if (smem->wake_armed) {
+		disable_irq_wake(smem->irq);
+		smem->wake_armed = false;
+	}
 
 	disable_irq(smem->irq);
 
