@@ -731,9 +731,9 @@ static void nanosic_wn8030_handle_vendor(struct nanosic_wn8030 *nanosic, u8 *buf
 
 			ret = qcom_battmgr_set_keyboard_plugin(plugin_attached);
 			if (ret)
-				dev_dbg(nanosic->dev,
-					"failed to notify keyboard plugin=%u: %d\n",
-					plugin_attached, ret);
+				dev_warn(nanosic->dev,
+					 "failed to notify keyboard plugin=%u: %d\n",
+					 plugin_attached, ret);
 
 			hinge_flags = plugin_attached ?
 				NANOSIC_HINGE_SAMPLE_ATTACHED : 0;
