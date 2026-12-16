@@ -1182,6 +1182,18 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	/* Halt the gmu cm3 core */
 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
 
+	/*
+	 * Clear the warm-boot marker so the next resume after a hang performs
+	 * a clean cold boot instead of skipping firmware load.  A7xx and A8xx
+	 * share TCM_RET_CNTL (A8xx does not set it in fw_start(), but clear it
+	 * defensively in case firmware/preboot left it set); legacy A6xx uses
+	 * GENERAL_7.
+	 */
+	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu))
+		a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
+	else if (gmu->legacy)
+		gmu_write(gmu, REG_A6XX_GMU_GENERAL_7, 0);
+
 	adreno_gpu->funcs->bus_halt(adreno_gpu, true);
 
 	/* Reset GPU core blocks */
@@ -1336,8 +1348,6 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	if (WARN(!gmu->initialized, "The GMU is not set up yet\n"))
 		return -EINVAL;
 
-	gmu->hung = false;
-
 	/* Turn on the resources */
 	pm_runtime_get_sync(gmu->dev);
 
@@ -1409,9 +1419,22 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Set the GPU to the current freq */
 	a6xx_gmu_set_initial_freq(gpu, gmu);
 
+	/* Only mark the GMU healthy after firmware boot and HFI setup succeeded */
+	gmu->hung = false;
+
 	return 0;
 
 disable_irq:
+	/*
+	 * a6xx_gmu_fw_start() sets the warm-boot marker before the fact that
+	 * firmware booted is known.  Clear it on failure so the next resume
+	 * does not try a warm boot with uninitialized firmware.
+	 */
+	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu))
+		a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
+	else if (gmu->legacy)
+		gmu_write(gmu, REG_A6XX_GMU_GENERAL_7, 0);
+
 	disable_irq(gmu->gmu_irq);
 	a6xx_rpmh_stop(gmu);
 disable_clk:
