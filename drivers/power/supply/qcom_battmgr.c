@@ -157,12 +157,13 @@ enum qcom_battmgr_variant {
 #define XM_BATT_PEN_TX_SS			0x5a
 #define XM_BATT_PEN_PLACE_ERR			0x5b
 #define XM_BATT_PEN_FAKE_SS			0x5c
-#define XM_BATT_FG1_RM				0x8a
-#define XM_BATT_FG1_FCC			0x8b
+/* Dual fuel-gauge remaining/full-charge capacity, in uAh (vendor IDs). */
+#define XM_BATT_FG1_RM				0x86
+#define XM_BATT_FG1_FCC			0x87
 #define XM_BATT_FG_FAST_CHARGE			0x8f
 #define XM_BATT_SLAVE_AUTHENTIC		0xa5
-#define XM_BATT_FG2_RM				0xa6
-#define XM_BATT_FG2_FCC			0xa7
+#define XM_BATT_FG2_RM				0x9e
+#define XM_BATT_FG2_FCC			0x9f
 #define XM_BATT_PPS_PTF			0xe7
 
 struct qcom_battmgr_enable_request {
