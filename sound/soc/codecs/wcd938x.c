@@ -157,6 +157,7 @@ struct wcd938x_priv {
 	struct wcd_mbhc *wcd_mbhc;
 	struct wcd_mbhc_config mbhc_cfg;
 	struct wcd_mbhc_intr intr_ids;
+	bool mbhc_disabled;
 	struct wcd_clsh_ctrl *clsh_info;
 	struct wcd_common common;
 	struct irq_domain *virq;
@@ -2592,6 +2593,9 @@ static void wcd938x_mbhc_deinit(struct snd_soc_component *component)
 {
 	struct wcd938x_priv *wcd938x = snd_soc_component_get_drvdata(component);
 
+	if (IS_ERR_OR_NULL(wcd938x->wcd_mbhc))
+		return;
+
 	wcd_mbhc_deinit(wcd938x->wcd_mbhc);
 }
 
@@ -3123,10 +3127,12 @@ static int wcd938x_soc_codec_probe(struct snd_soc_component *component)
 		break;
 	}
 
-	ret = wcd938x_mbhc_init(component);
-	if (ret) {
-		dev_err(component->dev,  "mbhc initialization failed\n");
-		goto err_free_aux_pdm_wd_int;
+	if (!wcd938x->mbhc_disabled) {
+		ret = wcd938x_mbhc_init(component);
+		if (ret) {
+			dev_err(component->dev, "mbhc initialization failed\n");
+			goto err_free_aux_pdm_wd_int;
+		}
 	}
 
 	return 0;
@@ -3160,6 +3166,10 @@ static int wcd938x_codec_set_jack(struct snd_soc_component *comp,
 				  struct snd_soc_jack *jack, void *data)
 {
 	struct wcd938x_priv *wcd = dev_get_drvdata(comp->dev);
+
+	/* MBHC was not initialized, e.g. because qcom,mbhc-disable is set */
+	if (!wcd->wcd_mbhc)
+		return 0;
 
 	if (jack)
 		return wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
@@ -3268,6 +3278,9 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device 
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to parse micbias data\n");
 
+	wcd938x->mbhc_disabled = of_property_read_bool(dev->of_node,
+						       "qcom,mbhc-disable");
+
 	cfg->mbhc_micbias = MIC_BIAS_2;
 	cfg->anc_micbias = MIC_BIAS_2;
 	cfg->v_hs_max = WCD_MBHC_HS_V_MAX;
@@ -3277,7 +3290,8 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device 
 	cfg->hs_thr = 1700;
 	cfg->hph_thr = 50;
 
-	wcd_dt_parse_mbhc_data(dev, cfg);
+	if (!wcd938x->mbhc_disabled)
+		wcd_dt_parse_mbhc_data(dev, cfg);
 
 	return 0;
 }
