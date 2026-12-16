@@ -2193,6 +2193,10 @@
 	remote-endpoint = <&redriver_ss_in>;
 };
 
+&aoss_qmp {
+	qcom,release-apss-qos-holds;
+};
+
 &xo_board {
 	clock-frequency = <76800000>;
 };
