@@ -151,6 +151,7 @@ struct wcd938x_priv {
 	struct device *rxdev;
 	struct device_node *rxnode, *txnode;
 	struct regmap *regmap;
+	struct regulator_bulk_data *supplies;
 	struct mutex micb_lock;
 	/* mbhc module */
 	struct wcd_mbhc *wcd_mbhc;
@@ -184,6 +185,18 @@ struct wcd938x_priv {
 static const char * const wcd938x_supplies[] = {
 	"vdd-rxtx", "vdd-io", "vdd-buck", "vdd-mic-bias",
 };
+
+static void wcd938x_disable_supplies(void *data)
+{
+	struct wcd938x_priv *wcd938x = data;
+	int ret;
+
+	ret = regulator_bulk_disable(ARRAY_SIZE(wcd938x_supplies),
+				     wcd938x->supplies);
+	if (ret)
+		dev_warn(wcd938x->common.dev,
+			 "failed to disable supplies: %d\n", ret);
+}
 
 static const SNDRV_CTL_TLVD_DECLARE_DB_MINMAX(ear_pa_gain, 600, -1800);
 static const DECLARE_TLV_DB_SCALE(line_gain, -3000, 150, 0);
@@ -3229,14 +3242,31 @@ static int wcd938x_populate_dt_data(struct wcd938x_priv *wcd938x, struct device 
 
 	cfg->swap_gnd_mic = wcd938x_swap_gnd_mic;
 
-	ret = devm_regulator_bulk_get_enable(dev, ARRAY_SIZE(wcd938x_supplies),
-					     wcd938x_supplies);
+	wcd938x->supplies = devm_kcalloc(dev, ARRAY_SIZE(wcd938x_supplies),
+					 sizeof(*wcd938x->supplies), GFP_KERNEL);
+	if (!wcd938x->supplies)
+		return -ENOMEM;
+
+	for (int i = 0; i < ARRAY_SIZE(wcd938x_supplies); i++)
+		wcd938x->supplies[i].supply = wcd938x_supplies[i];
+
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(wcd938x_supplies),
+				      wcd938x->supplies);
 	if (ret)
-		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+		return dev_err_probe(dev, ret, "Failed to get supplies\n");
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(wcd938x_supplies),
+				    wcd938x->supplies);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to enable supplies\n");
+
+	ret = devm_add_action_or_reset(dev, wcd938x_disable_supplies, wcd938x);
+	if (ret)
+		return ret;
 
 	ret = wcd_dt_parse_micbias_info(&wcd938x->common);
 	if (ret)
-		return dev_err_probe(dev, ret, "Failed to get and enable supplies\n");
+		return dev_err_probe(dev, ret, "Failed to parse micbias data\n");
 
 	cfg->mbhc_micbias = MIC_BIAS_2;
 	cfg->anc_micbias = MIC_BIAS_2;
@@ -3513,6 +3543,90 @@ static int wcd938x_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * The codec's rails are shared with the eUSB2 repeater and the Type-C switch.
+ * Release them in late suspend so those rails can be cut for system sleep, and
+ * restore the register state from the regmap cache on the way back.  The cache
+ * (REGCACHE_MAPLE with reg_defaults) makes a full power cycle safe.
+ */
+static struct regmap *wcd938x_tx_regmap(struct wcd938x_priv *wcd938x)
+{
+	if (!wcd938x->sdw_priv[AIF1_CAP])
+		return NULL;
+
+	return wcd938x->sdw_priv[AIF1_CAP]->regmap;
+}
+
+static int __maybe_unused wcd938x_suspend_late(struct device *dev)
+{
+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+	struct regmap *tx_regmap = wcd938x_tx_regmap(wcd938x);
+	int ret;
+
+	/*
+	 * The platform device links keep the SoundWire slaves active at
+	 * runtime, and the slave driver has no system sleep callbacks.  Make
+	 * sure the TX CSR cache is put in cache-only mode and marked dirty
+	 * before the codec rails are cut, so register writes during/after
+	 * power-down are cached and replayed on resume.
+	 */
+	if (tx_regmap) {
+		regcache_cache_only(tx_regmap, true);
+		regcache_mark_dirty(tx_regmap);
+	}
+
+	ret = regulator_bulk_disable(ARRAY_SIZE(wcd938x_supplies),
+				     wcd938x->supplies);
+	if (ret) {
+		if (tx_regmap)
+			regcache_cache_only(tx_regmap, false);
+		return ret;
+	}
+
+	return 0;
+}
+
+static int __maybe_unused wcd938x_resume_early(struct device *dev)
+{
+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+	int ret;
+
+	ret = regulator_bulk_enable(ARRAY_SIZE(wcd938x_supplies),
+				    wcd938x->supplies);
+	if (ret)
+		return ret;
+
+	usleep_range(1000, 1100);
+
+	return 0;
+}
+
+static int __maybe_unused wcd938x_resume(struct device *dev)
+{
+	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
+	struct regmap *tx_regmap = wcd938x_tx_regmap(wcd938x);
+	int ret;
+
+	if (!tx_regmap)
+		return 0;
+
+	regcache_cache_only(tx_regmap, false);
+	ret = regcache_sync(tx_regmap);
+	if (ret) {
+		dev_err(dev, "failed to sync codec registers: %d\n", ret);
+		regcache_cache_only(tx_regmap, true);
+		regcache_mark_dirty(tx_regmap);
+	}
+
+	return ret;
+}
+
+static const struct dev_pm_ops wcd938x_pm_ops = {
+	.suspend_late = pm_sleep_ptr(wcd938x_suspend_late),
+	.resume_early = pm_sleep_ptr(wcd938x_resume_early),
+	.resume = pm_sleep_ptr(wcd938x_resume),
+};
+
 static void wcd938x_remove(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3544,6 +3658,7 @@ static struct platform_driver wcd938x_codec_driver = {
 		.name = "wcd938x_codec",
 		.of_match_table = of_match_ptr(wcd938x_dt_match),
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&wcd938x_pm_ops),
 	},
 };
 
