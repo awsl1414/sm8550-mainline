@@ -7,6 +7,7 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/devm-helpers.h>
 #include <linux/hex.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
@@ -23,6 +24,7 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
+#include <linux/workqueue.h>
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
@@ -120,6 +122,8 @@ enum qcom_battmgr_variant {
 #define BATTMGR_XM_PROPERTY_SET		0x51
 
 #define BATTMGR_XM_KEYBOARD_PLUGIN		0xe4
+#define BATTMGR_XM_KEYBOARD_SYNC_MAX_RETRIES	10
+#define BATTMGR_XM_KEYBOARD_SYNC_RETRY_MS	500
 
 /* Xiaomi battery properties used by the vendor qti_battery_charger driver. */
 #define XM_BATT_VERIFY_DIGEST			0x01
@@ -468,6 +472,8 @@ struct qcom_battmgr {
 	bool charge_ctrl_persist;
 
 	struct work_struct enable_work;
+	struct delayed_work xiaomi_keyboard_work;
+	unsigned int xiaomi_keyboard_retries;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -477,6 +483,14 @@ struct qcom_battmgr {
 };
 
 static struct qcom_battmgr *xiaomi_battmgr;
+/*
+ * The Xiaomi keyboard plugin state is cached outside struct qcom_battmgr so
+ * early-boot HID notifications survive until the charger service comes up.
+ * Both fields are protected by xiaomi_battmgr_lock and persist across a
+ * battery manager re-probe until replaced by a new HID notification.
+ */
+static bool xiaomi_keyboard_attached;
+static bool xiaomi_keyboard_state_valid;
 static DEFINE_MUTEX(xiaomi_battmgr_lock);
 
 static void qcom_battmgr_add_stale_locked(struct qcom_battmgr *battmgr,
@@ -720,23 +734,111 @@ static int qcom_battmgr_xiaomi_request_property(struct qcom_battmgr *battmgr, in
 						       out_value, HZ, false);
 }
 
+static int qcom_battmgr_sync_keyboard_plugin(struct qcom_battmgr *battmgr)
+{
+	unsigned int retries;
+	bool attached;
+	int ret;
+
+	guard(mutex)(&xiaomi_battmgr_lock);
+	if (xiaomi_battmgr != battmgr || !xiaomi_keyboard_state_valid)
+		return 0;
+
+	if (READ_ONCE(battmgr->stopping) || READ_ONCE(battmgr->quiesce_external))
+		return -ENODEV;
+
+	attached = xiaomi_keyboard_attached;
+	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
+						   BATTMGR_XM_KEYBOARD_PLUGIN,
+						   attached, NULL);
+	if (!ret) {
+		battmgr->xiaomi_keyboard_retries = 0;
+		dev_dbg(battmgr->dev, "synced Xiaomi keyboard plugin=%u\n", attached);
+		return 0;
+	}
+
+	if (ret == -ENODEV || ret == -EAGAIN || ret == -ECONNRESET) {
+		/*
+		 * Shutdown or service down: stop() disables the work and a
+		 * later service-up replays the cached state via enable_work.
+		 */
+		dev_dbg(battmgr->dev, "deferred Xiaomi keyboard plugin=%u sync: %d\n",
+			attached, ret);
+		return ret;
+	}
+
+	if (battmgr->xiaomi_keyboard_retries++ < BATTMGR_XM_KEYBOARD_SYNC_MAX_RETRIES) {
+		retries = battmgr->xiaomi_keyboard_retries;
+		dev_dbg(battmgr->dev,
+			"failed to sync Xiaomi keyboard plugin=%u (%d), retry %u/%u\n",
+			attached, ret, retries, BATTMGR_XM_KEYBOARD_SYNC_MAX_RETRIES);
+		mod_delayed_work(system_freezable_wq, &battmgr->xiaomi_keyboard_work,
+				 msecs_to_jiffies(BATTMGR_XM_KEYBOARD_SYNC_RETRY_MS));
+	} else {
+		dev_dbg(battmgr->dev,
+			"failed to sync Xiaomi keyboard plugin=%u (%d), retries exhausted\n",
+			attached, ret);
+		battmgr->xiaomi_keyboard_retries = 0;
+	}
+
+	return ret;
+}
+
+static void qcom_battmgr_xiaomi_keyboard_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    xiaomi_keyboard_work);
+
+	qcom_battmgr_sync_keyboard_plugin(battmgr);
+}
+
+/*
+ * Cache the Xiaomi keyboard plugin state and notify the charger firmware.
+ *
+ * The cached state is replayed on SERVREG_SERVICE_STATE_UP, covering both
+ * cold boot before the ADSP service is up and ADSP PDR restarts, with bounded
+ * delayed-work retries on replay or immediate request timeouts.
+ *
+ * Return: 0 when the state was cached for replay or delivered successfully;
+ * a negative error only when an immediate request failed while the service
+ * was up (except during shutdown, where no retry is scheduled).
+ */
 int qcom_battmgr_set_keyboard_plugin(bool attached)
 {
 	struct qcom_battmgr *battmgr;
 	int ret;
 
-	mutex_lock(&xiaomi_battmgr_lock);
+	guard(mutex)(&xiaomi_battmgr_lock);
+	xiaomi_keyboard_attached = attached;
+	xiaomi_keyboard_state_valid = true;
+
 	battmgr = xiaomi_battmgr;
 	if (!battmgr) {
-		ret = -ENODEV;
-		goto out_unlock;
+		pr_debug("qcom_battmgr: cached Xiaomi keyboard plugin=%u before probe\n",
+			 attached);
+		return 0;
 	}
 
+	battmgr->xiaomi_keyboard_retries = 0;
 	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
 						   BATTMGR_XM_KEYBOARD_PLUGIN,
 						   attached, NULL);
-out_unlock:
-	mutex_unlock(&xiaomi_battmgr_lock);
+	if (!ret) {
+		cancel_delayed_work(&battmgr->xiaomi_keyboard_work);
+		dev_dbg(battmgr->dev, "set Xiaomi keyboard plugin=%u\n", attached);
+	} else if (ret == -EAGAIN || ret == -ECONNRESET) {
+		dev_dbg(battmgr->dev,
+			"cached Xiaomi keyboard plugin=%u, service down\n",
+			attached);
+		ret = 0;
+	} else if (ret != -ENODEV) {
+		dev_dbg(battmgr->dev,
+			"failed to set Xiaomi keyboard plugin=%u (%d), scheduling retry\n",
+			attached, ret);
+		mod_delayed_work(system_freezable_wq, &battmgr->xiaomi_keyboard_work,
+				 msecs_to_jiffies(BATTMGR_XM_KEYBOARD_SYNC_RETRY_MS));
+	}
 
 	return ret;
 }
@@ -3118,6 +3220,13 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	if (ret && ret != -ENODEV && ret != -EAGAIN && ret != -ECONNRESET)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 	qcom_battmgr_xiaomi_schedule_charge_ctrl(battmgr);
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8550) {
+		mutex_lock(&xiaomi_battmgr_lock);
+		battmgr->xiaomi_keyboard_retries = 0;
+		mutex_unlock(&xiaomi_battmgr_lock);
+		qcom_battmgr_sync_keyboard_plugin(battmgr);
+	}
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -3125,23 +3234,37 @@ static void qcom_battmgr_pdr_notify(void *priv, int state)
 	struct qcom_battmgr *battmgr = priv;
 	bool up = state == SERVREG_SERVICE_STATE_UP;
 	bool schedule_enable = false;
+	bool cancel_keyboard = false;
 
-	guard(spinlock_irqsave)(&battmgr->response_lock);
-	if (battmgr->service_up == up)
-		return;
+	scoped_guard(spinlock_irqsave, &battmgr->response_lock) {
+		if (battmgr->service_up == up)
+			return;
 
-	WRITE_ONCE(battmgr->service_generation, battmgr->service_generation + 1);
-	WRITE_ONCE(battmgr->service_up, up);
-	qcom_battmgr_clear_stale_locked(battmgr);
-	if (up) {
-		if (!READ_ONCE(battmgr->quiesce_external) && !READ_ONCE(battmgr->stopping))
-			schedule_enable = true;
-	} else if (battmgr->request_pending) {
-		battmgr->error = -ECONNRESET;
-		battmgr->request_pending = false;
-		complete(&battmgr->ack);
+		WRITE_ONCE(battmgr->service_generation,
+			   battmgr->service_generation + 1);
+		WRITE_ONCE(battmgr->service_up, up);
+		qcom_battmgr_clear_stale_locked(battmgr);
+		if (up) {
+			if (!READ_ONCE(battmgr->quiesce_external) &&
+			    !READ_ONCE(battmgr->stopping))
+				schedule_enable = true;
+		} else {
+			cancel_keyboard = true;
+			if (battmgr->request_pending) {
+				battmgr->error = -ECONNRESET;
+				battmgr->request_pending = false;
+				complete(&battmgr->ack);
+			}
+		}
 	}
 
+	/*
+	 * Non-sync cancel is safe here: the worker and the service-up replay
+	 * revalidate the cached state and service state, and stop() disables
+	 * the work synchronously.
+	 */
+	if (cancel_keyboard)
+		cancel_delayed_work(&battmgr->xiaomi_keyboard_work);
 	if (schedule_enable)
 		schedule_work(&battmgr->enable_work);
 }
@@ -3286,6 +3409,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (ret)
 		return ret;
 
+	ret = devm_delayed_work_autocancel(dev, &battmgr->xiaomi_keyboard_work,
+					   qcom_battmgr_xiaomi_keyboard_worker);
+	if (ret)
+		return ret;
+
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
 						       qcom_battmgr_pdr_notify,
@@ -3310,6 +3438,8 @@ static void qcom_battmgr_stop(struct auxiliary_device *adev, bool shutdown)
 	mutex_lock(&battmgr->lock);
 	WRITE_ONCE(battmgr->quiesce_external, true);
 	mutex_unlock(&battmgr->lock);
+
+	disable_delayed_work_sync(&battmgr->xiaomi_keyboard_work);
 
 	if (battmgr->xiaomi_charge_ctrl)
 		qcom_battmgr_xiaomi_cleanup_charge_ctrl(battmgr, shutdown);
