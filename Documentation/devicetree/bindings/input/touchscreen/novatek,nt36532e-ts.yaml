@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 %YAML 1.2
 ---
-$id: http://devicetree.org/schemas/input/touchscreen/novatek,nt36532e.yaml#
+$id: http://devicetree.org/schemas/input/touchscreen/novatek,nt36532e-ts.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
 title: Novatek NT36532E SPI touchscreen controller
@@ -16,8 +16,8 @@ description:
 
 properties:
   compatible:
-    const: novatek,NVT-ts-spi
-    description: Legacy compatible string used by the Xiaomi sheng DTS.
+    const: novatek,nt36532e-ts
+    description: Novatek NT36532E SPI touchscreen controller.
 
   reg:
     maxItems: 1
@@ -33,7 +33,6 @@ properties:
     maxItems: 1
 
   novatek,irq-gpio:
-    $ref: /schemas/types.yaml#/definitions/phandle-array
     maxItems: 1
     description: Interrupt GPIO used by the controller.
 
@@ -47,7 +46,7 @@ properties:
     description: Phandle to the DSI panel this controller is glued to.
 
   firmware-name:
-    $ref: /schemas/types.yaml#/definitions/string
+    maxItems: 1
     description: Firmware file to download to the controller.
 
 required:
@@ -65,12 +64,13 @@ examples:
         #size-cells = <0>;
 
         touchscreen@0 {
-            compatible = "novatek,NVT-ts-spi";
+            compatible = "novatek,nt36532e-ts";
             reg = <0>;
-            novatek,irq-gpio = <&tlmm 25 0x2001>;
-            panel = <&display_panel>;
+
             firmware-name = "novatek/novatek_nt36532_n81a_fw_csot.bin";
+            panel = <&display_panel>;
             vdd-supply = <&vreg_l13b>;
             vddio-supply = <&vreg_l12b>;
+            novatek,irq-gpio = <&tlmm 25 0x2001>;
         };
     };

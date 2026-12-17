@@ -45,6 +45,11 @@ required:
   - compatible
   - reg
   - interrupts
+  - reset-gpios
+  - status-gpios
+  - sleep-gpios
+  - vddio-supply
+  - dvdd-supply
 
 additionalProperties: false
 
@@ -60,14 +65,15 @@ examples:
         keyboard@4c {
             compatible = "nanosic,wn8030-sheng";
             reg = <0x4c>;
+
+            dvdd-supply = <&vreg_l13b>;
             interrupt-parent = <&tlmm>;
             interrupts = <62 IRQ_TYPE_EDGE_RISING>;
-            wakeup-source;
             reset-gpios = <&tlmm 58 GPIO_ACTIVE_LOW>;
             sleep-gpios = <&tlmm 57 GPIO_ACTIVE_LOW>;
             status-gpios = <&tlmm 56 GPIO_ACTIVE_HIGH>;
             vddio-supply = <&vreg_l12b>;
-            dvdd-supply = <&vreg_l13b>;
+            wakeup-source;
         };
     };
 ...

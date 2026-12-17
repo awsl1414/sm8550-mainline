@@ -34,6 +34,8 @@ properties:
   interrupt-names:
     const: smp2p-sleepstate-in
 
+  wakeup-source: true
+
 required:
   - compatible
   - qcom,smem-states
@@ -48,8 +50,9 @@ examples:
 
     smp2p-sleepstate {
         compatible = "qcom,smp2p-sleepstate";
-        qcom,smem-states = <&smp2p_adsp_sleepstate_out 12>;
         interrupt-parent = <&smp2p_adsp_sleepstate_in>;
         interrupts = <0 IRQ_TYPE_EDGE_BOTH>;
         interrupt-names = "smp2p-sleepstate-in";
+        wakeup-source;
+        qcom,smem-states = <&smp2p_adsp_sleepstate_out 12>;
     };

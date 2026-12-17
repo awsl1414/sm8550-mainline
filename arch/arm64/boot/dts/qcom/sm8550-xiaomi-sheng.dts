@@ -67,10 +67,11 @@
 
 	smp2p-sleepstate {
 		compatible = "qcom,smp2p-sleepstate";
-		qcom,smem-states = <&smp2p_adsp_sleepstate_out 12>;
 		interrupt-parent = <&smp2p_adsp_sleepstate_in>;
 		interrupts = <0 IRQ_TYPE_EDGE_BOTH>;
 		interrupt-names = "smp2p-sleepstate-in";
+		qcom,smem-states = <&smp2p_adsp_sleepstate_out 12>;
+		wakeup-source;
 	};
 
 	chosen {
@@ -120,31 +121,31 @@
 	 * nothing turned them off over system sleep until they were modelled
 	 * here; the panel driver now owns them.
 	 */
-	display_panel_vddi: display-panel-vddi-regulator {
+	display_panel_vci: display-panel-vci-regulator {
 		compatible = "regulator-fixed";
-		regulator-name = "display_panel_vddi";
-		regulator-min-microvolt = <1800000>;
-		regulator-max-microvolt = <1800000>;
-		gpio = <&tlmm 126 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		gpio = <&tlmm 127 GPIO_ACTIVE_HIGH>;
+		regulator-name = "regulator-display-panel-vci";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
 	};
 
 	display_panel_vddd: display-panel-vddd-regulator {
 		compatible = "regulator-fixed";
-		regulator-name = "display_panel_vddd";
+		enable-active-high;
+		gpio = <&tlmm 42 GPIO_ACTIVE_HIGH>;
+		regulator-name = "regulator-display-panel-vddd";
 		regulator-min-microvolt = <1500000>;
 		regulator-max-microvolt = <1500000>;
-		gpio = <&tlmm 42 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
 	};
 
-	display_panel_vci: display-panel-vci-regulator {
+	display_panel_vddi: display-panel-vddi-regulator {
 		compatible = "regulator-fixed";
-		regulator-name = "display_panel_vci";
-		regulator-min-microvolt = <3000000>;
-		regulator-max-microvolt = <3000000>;
-		gpio = <&tlmm 127 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+		gpio = <&tlmm 126 GPIO_ACTIVE_HIGH>;
+		regulator-name = "regulator-display-panel-vddi";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
 	};
 
 	gpio-keys {
@@ -188,6 +189,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		orientation-gpios = <&tlmm 11 GPIO_ACTIVE_HIGH>;
+		qcom,xiaomi-charge-control;
 
 		connector@0 {
 			compatible = "usb-c-connector";
@@ -1865,7 +1867,7 @@
 	status = "okay";
 
 	touchscreen@0 {
-		compatible = "novatek,NVT-ts-spi";
+		compatible = "novatek,nt36532e-ts";
 		reg = <0>;
 
 		spi-max-frequency = <19200000>;
@@ -2174,16 +2176,16 @@
  * Mainline does not describe them, so the ADSP keeps signalling the AP as
  * if it were awake.
  */
-&{/smp2p-adsp} {
+&smp2p_adsp {
 	smp2p_adsp_sleepstate_out: sleepstate-out {
 		qcom,entry-name = "sleepstate";
 		#qcom,smem-state-cells = <1>;
 	};
 
 	smp2p_adsp_sleepstate_in: sleepstate-in {
-		qcom,entry-name = "sleepstate_see";
-		interrupt-controller;
 		#interrupt-cells = <2>;
+		interrupt-controller;
+		qcom,entry-name = "sleepstate_see";
 	};
 };
 

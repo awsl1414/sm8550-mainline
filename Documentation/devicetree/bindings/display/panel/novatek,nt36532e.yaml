@@ -15,6 +15,9 @@ description:
   described with a device-specific compatible followed by the controller
   compatible.
 
+allOf:
+  - $ref: panel-common.yaml#
+
 properties:
   compatible:
     items:
@@ -64,7 +67,7 @@ required:
   - reset-gpios
   - ports
 
-additionalProperties: false
+unevaluatedProperties: false
 
 examples:
   - |
@@ -77,13 +80,14 @@ examples:
         panel@0 {
             compatible = "xiaomi,sheng-nt36532e", "novatek,nt36532e";
             reg = <0>;
-            vddio-supply = <&vreg_l8c>;
-            vddi-supply = <&vreg_l8c>;
-            vddd-supply = <&vreg_bob1>;
-            vci-supply = <&vreg_bob2>;
+
             avdd-supply = <&vreg_bob1>;
             avee-supply = <&vreg_bob2>;
             reset-gpios = <&tlmm 133 GPIO_ACTIVE_LOW>;
+            vci-supply = <&vreg_bob2>;
+            vddd-supply = <&vreg_bob1>;
+            vddi-supply = <&vreg_l8c>;
+            vddio-supply = <&vreg_l8c>;
 
             ports {
                 #address-cells = <1>;
@@ -91,6 +95,7 @@ examples:
 
                 port@0 {
                     reg = <0>;
+
                     endpoint {
                         remote-endpoint = <&dsi0_out>;
                     };

@@ -1156,7 +1156,7 @@
 		};
 	};
 
-	smp2p-adsp {
+	smp2p_adsp: smp2p-adsp {
 		compatible = "qcom,smp2p";
 		qcom,smem = <443>, <429>;
 		interrupts-extended = <&ipcc IPCC_CLIENT_LPASS
