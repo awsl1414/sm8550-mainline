@@ -412,8 +412,15 @@ static void dpu_encoder_phys_vid_prepare_seamless_mode(
 	phys_enc->cached_mode = crtc_state->adjusted_mode;
 	dpu_encoder_phys_vid_setup_timing_engine(phys_enc);
 
+	/*
+	 * On DPU >= 5 a shared Active CTL is used and CTL_INTF_FLUSH needs
+	 * both the master and slave INTF bits even when the kickoff itself
+	 * uses a single CTL_FLUSH.  Always update the slave INTF/MERGE_3D
+	 * pending flush masks while keeping the single-flush kickoff.
+	 */
 	single_flush = dpu_encoder_phys_vid_needs_single_flush(phys_enc);
-	if (!single_flush || dpu_encoder_phys_vid_is_master(phys_enc)) {
+	if (phys_enc->dpu_kms->catalog->mdss_ver->core_major_ver >= 5 ||
+	    !single_flush || dpu_encoder_phys_vid_is_master(phys_enc)) {
 		ctl->ops.update_pending_flush_intf(ctl,
 						   phys_enc->hw_intf->idx);
 		if (ctl->ops.update_pending_flush_merge_3d &&

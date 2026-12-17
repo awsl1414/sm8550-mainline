@@ -68,6 +68,7 @@ struct eusb2_repeater {
 	struct regulator_bulk_data *vregs;
 	const struct eusb2_repeater_cfg *cfg;
 	enum phy_mode mode;
+	bool inited;
 };
 
 static const char * const pm8550b_vreg_l[] = {
@@ -138,25 +139,19 @@ static int eusb2_repeater_init_vregs(struct eusb2_repeater *rptr)
 	return devm_regulator_bulk_get(dev, num, rptr->vregs);
 }
 
-static int eusb2_repeater_init(struct phy *phy)
+static int eusb2_repeater_apply_tuning(struct eusb2_repeater *rptr)
 {
-	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
 	struct device_node *np = rptr->dev->of_node;
 	struct regmap *regmap = rptr->regmap;
 	u32 poll_val;
 	s32 dt_val;
-	int ret;
 	int i;
 	u8 val;
-
-	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
-	if (ret)
-		return ret;
 
 	regmap_write(regmap, EUSB2_EN_CTL1, EUSB2_RPTR_EN);
 
 	/* Write registers from init table */
-	for (int i = 0; i < rptr->cfg->init_tbl_num; i++)
+	for (i = 0; i < rptr->cfg->init_tbl_num; i++)
 		regmap_write(regmap, rptr->cfg->init_tbl[i].reg,
 			     rptr->cfg->init_tbl[i].value);
 
@@ -183,12 +178,29 @@ static int eusb2_repeater_init(struct phy *phy)
 	}
 
 	/* Wait for status OK */
-	ret = regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, poll_val,
-				       poll_val & RPTR_OK, 10, 5);
-	if (ret)
-		dev_err(rptr->dev, "initialization timed-out\n");
+	return regmap_read_poll_timeout(regmap, EUSB2_RPTR_STATUS, poll_val,
+					poll_val & RPTR_OK, 10, 5);
+}
 
-	return ret;
+static int eusb2_repeater_init(struct phy *phy)
+{
+	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
+	int ret;
+
+	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
+	if (ret)
+		return ret;
+
+	ret = eusb2_repeater_apply_tuning(rptr);
+	if (ret) {
+		dev_err(rptr->dev, "initialization timed-out\n");
+		regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+		return ret;
+	}
+
+	rptr->inited = true;
+
+	return 0;
 }
 
 static int eusb2_repeater_set_mode(struct phy *phy,
@@ -221,6 +233,8 @@ static int eusb2_repeater_set_mode(struct phy *phy,
 		return -EINVAL;
 	}
 
+	rptr->mode = mode;
+
 	return 0;
 }
 
@@ -228,8 +242,55 @@ static int eusb2_repeater_exit(struct phy *phy)
 {
 	struct eusb2_repeater *rptr = phy_get_drvdata(phy);
 
+	rptr->inited = false;
+
 	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
 }
+
+/*
+ * The USB controller keeps the repeater initialised over system sleep, so
+ * nothing turns its vdd18/vdd3 rails off.  Cut them in late suspend and
+ * re-apply the init table on resume; the repeater is only needed for USB
+ * transfer and loses all state when it is powered down.
+ */
+static int __maybe_unused eusb2_repeater_suspend_late(struct device *dev)
+{
+	struct eusb2_repeater *rptr = dev_get_drvdata(dev);
+
+	if (!rptr->inited)
+		return 0;
+
+	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
+}
+
+static int __maybe_unused eusb2_repeater_resume_early(struct device *dev)
+{
+	struct eusb2_repeater *rptr = dev_get_drvdata(dev);
+	int ret;
+
+	if (!rptr->inited)
+		return 0;
+
+	ret = regulator_bulk_enable(rptr->cfg->num_vregs, rptr->vregs);
+	if (ret)
+		return ret;
+
+	usleep_range(1000, 1100);
+
+	ret = eusb2_repeater_apply_tuning(rptr);
+	if (ret)
+		return ret;
+
+	if (rptr->mode == PHY_MODE_USB_HOST || rptr->mode == PHY_MODE_USB_DEVICE)
+		return eusb2_repeater_set_mode(rptr->phy, rptr->mode, 0);
+
+	return 0;
+}
+
+static const struct dev_pm_ops eusb2_repeater_pm_ops = {
+	SET_LATE_SYSTEM_SLEEP_PM_OPS(eusb2_repeater_suspend_late,
+				     eusb2_repeater_resume_early)
+};
 
 static const struct phy_ops eusb2_repeater_ops = {
 	.init		= eusb2_repeater_init,
@@ -339,6 +400,7 @@ static struct platform_driver eusb2_repeater_driver = {
 	.driver = {
 		.name	= "qcom-eusb2-repeater",
 		.of_match_table = eusb2_repeater_of_match_table,
+		.pm	= &eusb2_repeater_pm_ops,
 	},
 };
 

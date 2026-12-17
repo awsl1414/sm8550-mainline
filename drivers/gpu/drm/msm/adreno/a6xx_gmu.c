@@ -19,6 +19,50 @@
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
 
+#define A6XX_FAULT_COREDUMP_WAIT_MS	2000
+
+/*
+ * Clear the warm-boot marker so the next resume after a hang performs a clean
+ * cold boot instead of skipping firmware load.  A7xx and A8xx share
+ * TCM_RET_CNTL (A8xx does not set it in fw_start(), but clear it defensively
+ * in case firmware/preboot left it set); legacy A6xx uses GENERAL_7.
+ */
+void a6xx_gmu_clear_warm_boot_marker(struct a6xx_gmu *gmu)
+{
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+
+	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu))
+		a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
+	else if (gmu->legacy)
+		gmu_write(gmu, REG_A6XX_GMU_GENERAL_7, 0);
+}
+
+/*
+ * A GMU/HFI poll may time out because the GMU is temporarily wedged from
+ * pending faults from the GPU and a devcoredump is being taken.  Wait until
+ * the MMU is resumed so the caller can poll again, with a bounded wait so a
+ * lost completion cannot hang it forever.
+ *
+ * Return: true if the caller should poll again (the completion was seen or
+ * already done), false if it should stop; @timed_out is set when the bounded
+ * wait expired.
+ */
+bool a6xx_gmu_wait_for_fault_coredump(struct a6xx_gmu *gmu, bool *timed_out)
+{
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+
+	if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+		return false;
+
+	if (wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+					msecs_to_jiffies(A6XX_FAULT_COREDUMP_WAIT_MS)))
+		return true;
+
+	*timed_out = true;
+	return false;
+}
+
 static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
@@ -64,10 +108,17 @@ static irqreturn_t a6xx_hfi_irq(int irq, void *data)
 	struct a6xx_gmu *gmu = data;
 	u32 status;
 
-	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO);
-	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
+	/*
+	 * Only clear what this handler deals with: the HFI response (MSGQ) and
+	 * OOB ack bits are polled for, and clearing them here loses the GMU's
+	 * answer to whoever is waiting for it.
+	 */
+	status = gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO) &
+		 A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT;
 
-	if (status & A6XX_GMU_GMU2HOST_INTR_INFO_CM3_FAULT) {
+	if (status) {
+		gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, status);
+
 		dev_err_ratelimited(gmu->dev, "GMU firmware fault\n");
 
 		a6xx_gmu_fault(gmu);
@@ -357,7 +408,7 @@ static int a6xx_gmu_hfi_start(struct a6xx_gmu *gmu)
 	gmu_write(gmu, REG_A6XX_GMU_HFI_CTRL_INIT, 1);
 
 	ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_HFI_CTRL_STATUS, val,
-		val & 1, 100, 10000);
+		val & 1, 100, 100000);
 	if (ret)
 		DRM_DEV_ERROR(gmu->dev, "Unable to start the HFI queues\n");
 
@@ -413,6 +464,7 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+	bool coredump_timeout = false;
 	int ret;
 	u32 val;
 	int request, ack;
@@ -446,26 +498,27 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 	do {
 		/* Wait for the acknowledge interrupt */
 		ret = gmu_poll_timeout(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO, val,
-			val & (1 << ack), 100, 10000);
+			val & (1 << ack), 100, 100000);
 
 		if (!ret)
 			break;
 
-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+		if (!a6xx_gmu_wait_for_fault_coredump(gmu, &coredump_timeout))
 			break;
-
-		/* We may timeout because the GMU is temporarily wedged from
-		 * pending faults from the GPU and we are taking a devcoredump.
-		 * Wait until the MMU is resumed and try again.
-		 */
-		wait_for_completion(&a6xx_gpu->base.fault_coredump_done);
 	} while (true);
 
-	if (ret)
-		DRM_DEV_ERROR(gmu->dev,
-			"Timeout waiting for GMU OOB set %s: 0x%x\n",
+	if (ret) {
+		if (coredump_timeout)
+			dev_err(gmu->dev,
+				"Timeout waiting for fault coredump completion while setting GMU OOB %s: 0x%x\n",
 				a6xx_gmu_oob_bits[state].name,
 				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+		else
+			dev_err(gmu->dev,
+				"Timeout waiting for GMU OOB set %s: 0x%x\n",
+				a6xx_gmu_oob_bits[state].name,
+				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+	}
 
 	/* Clear the acknowledge interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, 1 << ack);
@@ -1181,6 +1234,8 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	/* Halt the gmu cm3 core */
 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
 
+	a6xx_gmu_clear_warm_boot_marker(gmu);
+
 	adreno_gpu->funcs->bus_halt(adreno_gpu, true);
 
 	/* Reset GPU core blocks */
@@ -1339,8 +1394,6 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	if (WARN(!gmu->initialized, "The GMU is not set up yet\n"))
 		return -EINVAL;
 
-	gmu->hung = false;
-
 	/* Turn on the resources */
 	pm_runtime_get_sync(gmu->dev);
 
@@ -1363,6 +1416,15 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 
 	/* Set the bus quota to a reasonable value for boot */
 	a6xx_gmu_set_initial_bw(gpu, gmu);
+
+	/*
+	 * GMU2HOST_INTR_MASK resets to 0 when the GMU powers down.  Mask the
+	 * HFI interrupt line before booting so a stale or lazy HFI interrupt
+	 * cannot race with the initial frequency setup and GPU_SET OOB
+	 * polling; the mask is narrowed to A6XX_HFI_IRQ_MASK after a
+	 * successful boot below.
+	 */
+	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~0);
 
 	/* Enable the GMU interrupt */
 	gmu_write(gmu, REG_A6XX_GMU_AO_HOST_INTERRUPT_CLR, ~0);
@@ -1407,9 +1469,19 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	if (a6xx_gmu_scales_bw(gmu))
 		dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
 
+	/* Only mark the GMU healthy after firmware boot and HFI setup succeeded */
+	gmu->hung = false;
+
 	return 0;
 
 disable_irq:
+	/*
+	 * a6xx_gmu_fw_start() sets the warm-boot marker before the fact that
+	 * firmware booted is known.  Clear it on failure so the next resume
+	 * does not try a warm boot with uninitialized firmware.
+	 */
+	a6xx_gmu_clear_warm_boot_marker(gmu);
+
 	disable_irq(gmu->gmu_irq);
 	a6xx_rpmh_stop(gmu);
 disable_clk:

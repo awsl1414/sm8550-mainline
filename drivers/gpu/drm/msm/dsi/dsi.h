@@ -51,7 +51,13 @@ struct msm_dsi {
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder);
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg);
-bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len);
+struct msm_dsi_dma_schedule {
+	bool enabled;
+	u32 line;
+};
+
+bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len,
+				      const struct msm_dsi_dma_schedule *schedule);
 int msm_dsi_manager_register(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_tpg_enable(void);
@@ -67,7 +73,8 @@ int msm_dsi_host_cmd_tx(struct mipi_dsi_host *host,
 int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host,
-					u32 dma_base, u32 len);
+					u32 dma_base, u32 len,
+					const struct msm_dsi_dma_schedule *schedule);
 int msm_dsi_host_enable(struct mipi_dsi_host *host);
 int msm_dsi_host_disable(struct mipi_dsi_host *host);
 void msm_dsi_host_enable_irq(struct mipi_dsi_host *host);
@@ -81,6 +88,7 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 int msm_dsi_host_seamless_mode_set(struct mipi_dsi_host *host,
 				   const struct drm_display_mode *mode,
 				   bool is_bonded_dsi);
+void msm_dsi_host_seamless_timing_flush(struct mipi_dsi_host *host);
 int msm_dsi_host_timing_db_update(struct mipi_dsi_host *host, bool enable);
 enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode);
@@ -135,6 +143,7 @@ int msm_dsi_manager_seamless_mode_set(struct msm_dsi *msm_dsi,
 				      const struct drm_display_mode *old_mode,
 				      const struct drm_display_mode *new_mode);
 void msm_dsi_manager_seamless_begin(struct msm_dsi *msm_dsi);
+void msm_dsi_manager_seamless_timing_flush(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_seamless_pre_kickoff(struct msm_dsi *msm_dsi,
 					  const struct drm_display_mode *old_mode,
 					  const struct drm_display_mode *new_mode);

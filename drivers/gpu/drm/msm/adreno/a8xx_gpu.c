@@ -883,6 +883,7 @@ void a8xx_recover(struct msm_gpu *gpu)
 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
 	int active_submits;
+	int ret;
 
 	adreno_dump_info(gpu);
 
@@ -891,6 +892,7 @@ void a8xx_recover(struct msm_gpu *gpu)
 	 * about to trigger
 	 */
 	a6xx_gpu->hung = true;
+	gmu->hung = true;
 
 	if (adreno_gpu->funcs->gx_is_on(adreno_gpu)) {
 		/*
@@ -941,8 +943,15 @@ void a8xx_recover(struct msm_gpu *gpu)
 	gpu->active_submits = active_submits;
 	mutex_unlock(&gpu->active_lock);
 
-	msm_gpu_hw_init(gpu);
-	a6xx_gpu->hung = false;
+	ret = msm_gpu_hw_init(gpu);
+	if (ret) {
+		dev_err(&gpu->pdev->dev,
+			"%s: hw_init failed during recovery: %d\n",
+			gpu->name, ret);
+		/* Keep hung set so the next stop forces a cold boot. */
+	} else {
+		a6xx_gpu->hung = false;
+	}
 }
 
 static const char *a8xx_uche_fault_block(struct msm_gpu *gpu, u32 mid)

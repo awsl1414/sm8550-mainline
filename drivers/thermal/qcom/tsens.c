@@ -1127,6 +1127,67 @@ static int tsens_get_temp(struct thermal_zone_device *tz, int *temp)
 	return priv->ops->get_temp(s, temp);
 }
 
+static bool tsens_lower_irq_enabled(struct tsens_priv *priv, u32 hw_id)
+{
+	u32 index = tsens_version(priv) >= VER_2_X ?
+		    LOW_INT_MASK_0 + hw_id : LOW_INT_CLEAR_0 + hw_id;
+	unsigned int val = 0;
+	int ret;
+
+	ret = regmap_field_read(priv->rf[index], &val);
+	if (ret)
+		return true;
+
+	return !val;
+}
+
+static int __maybe_unused tsens_prepare(struct device *dev)
+{
+	struct tsens_priv *priv = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 saved = 0;
+	unsigned int i;
+
+	if (tsens_version(priv) < VER_0_1)
+		return 0;
+
+	/*
+	 * The thermal core suspends every zone before device prepare
+	 * callbacks run, so a lower threshold crossed by falling
+	 * temperatures cannot be serviced and the level IRQ refires
+	 * until zones resume, aborting suspend once wake-armed.  Mask
+	 * LOWER across the transition and remember which sensors had it
+	 * enabled so resume can restore the same mask.  UPPER stays armed
+	 * so overheating still wakes the system.
+	 */
+	spin_lock_irqsave(&priv->ul_lock, flags);
+	for (i = 0; i < priv->num_sensors; i++) {
+		if (tsens_lower_irq_enabled(priv, priv->sensor[i].hw_id))
+			saved |= BIT(i);
+		tsens_set_interrupt(priv, priv->sensor[i].hw_id, LOWER, false);
+	}
+	priv->lower_irq_saved = saved;
+	spin_unlock_irqrestore(&priv->ul_lock, flags);
+
+	return 0;
+}
+
+static void tsens_restore_lower_irqs(struct tsens_priv *priv)
+{
+	unsigned long flags;
+	u32 saved;
+	unsigned int i;
+
+	spin_lock_irqsave(&priv->ul_lock, flags);
+	saved = priv->lower_irq_saved;
+	priv->lower_irq_saved = 0;
+	for (i = 0; i < priv->num_sensors; i++) {
+		if (saved & BIT(i))
+			tsens_set_interrupt(priv, priv->sensor[i].hw_id, LOWER, true);
+	}
+	spin_unlock_irqrestore(&priv->ul_lock, flags);
+}
+
 static int  __maybe_unused tsens_suspend(struct device *dev)
 {
 	int ret = 0;
@@ -1152,10 +1213,28 @@ static int __maybe_unused tsens_resume(struct device *dev)
 			return ret;
 	}
 
-	return tsens_resume_common(priv);
+	ret = tsens_resume_common(priv);
+	tsens_restore_lower_irqs(priv);
+
+	return ret;
 }
 
-static SIMPLE_DEV_PM_OPS(tsens_pm_ops, tsens_suspend, tsens_resume);
+static void __maybe_unused tsens_complete(struct device *dev)
+{
+	struct tsens_priv *priv = dev_get_drvdata(dev);
+
+	/*
+	 * Restore LOWER interrupts even if the suspend was aborted after
+	 * .prepare without running .resume.
+	 */
+	tsens_restore_lower_irqs(priv);
+}
+
+static const struct dev_pm_ops tsens_pm_ops = {
+	.prepare = pm_sleep_ptr(tsens_prepare),
+	.complete = pm_sleep_ptr(tsens_complete),
+	SET_SYSTEM_SLEEP_PM_OPS(tsens_suspend, tsens_resume)
+};
 
 static const struct of_device_id tsens_table[] = {
 	{

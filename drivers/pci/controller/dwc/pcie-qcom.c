@@ -2451,9 +2451,69 @@ err_pm_runtime_put:
 	return ret;
 }
 
+struct qcom_pcie_downstream_state {
+	bool d3hot;
+	bool wakeup_enabled;
+};
+
+static int qcom_pcie_check_downstream_d3hot(struct pci_dev *dev, void *data)
+{
+	struct qcom_pcie_downstream_state *state = data;
+
+	if (!dev->dev.driver && !pci_is_enabled(dev))
+		return 0;
+
+	/*
+	 * Do not power down the link if a downstream function is allowed to
+	 * wake the system: WAKE# routing is board-specific and may rely on
+	 * the link/controller staying powered.
+	 */
+	if (device_may_wakeup(&dev->dev)) {
+		state->wakeup_enabled = true;
+		return 0;
+	}
+
+	/* Bridges may legitimately stay in D0; only endpoints must be down. */
+	if (!pci_is_bridge(dev) && dev->current_state != PCI_D3hot)
+		state->d3hot = false;
+
+	return 0;
+}
+
+static bool qcom_pcie_downstream_d3hot(struct dw_pcie *pci)
+{
+	struct qcom_pcie_downstream_state state = { .d3hot = true };
+	struct pci_host_bridge *bridge = pci->pp.bridge;
+
+	if (!bridge || !bridge->bus)
+		return false;
+
+	pci_walk_bus(bridge->bus, qcom_pcie_check_downstream_d3hot, &state);
+	if (state.wakeup_enabled) {
+		dev_dbg(pci->dev,
+			"wakeup-enabled downstream device, keeping link powered\n");
+		return false;
+	}
+
+	return state.d3hot;
+}
+
+/*
+ * Stop the link and run the host deinit path for boards without a platform
+ * power state on the root port.  pwrctrl devices were not created while the
+ * host was suspended, so skip that part of qcom_pcie_host_deinit().
+ */
+static void qcom_pcie_stop_link_and_deinit(struct qcom_pcie *pcie)
+{
+	dw_pcie_stop_link(pcie->pci);
+	if (pcie->pci->pp.ops->deinit)
+		pcie->pci->pp.ops->deinit(&pcie->pci->pp);
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
+	bool stopped_here = false;
 	int ret = 0;
 	const struct qcom_pcie_cfg *pcie_cfg = of_device_get_match_data(dev);
 
@@ -2468,17 +2528,60 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (ret)
 		return ret;
 
-	if (pcie->pci->suspended) {
-		ret = icc_disable(pcie->icc_mem);
-		if (ret)
-			dev_err(dev, "Failed to disable PCIe-MEM interconnect path: %d\n", ret);
+	/*
+	 * The DesignWare core refuses to stop the link when the root port is
+	 * left in D0, which is what happens on boards where the root port has
+	 * no platform power state: the controller, its PHY and clocks, and the
+	 * attached endpoint then stay powered through suspend-to-idle.  If all
+	 * downstream devices have reached D3hot, stop the link and release the
+	 * controller anyway.  Wakeup is out of band (WAKE# GPIO), so genpd can
+	 * power the domain down.
+	 */
+	if (!pcie->pci->suspended && qcom_pcie_downstream_d3hot(pcie->pci)) {
+		/*
+		 * For boards without a platform power state on the root port:
+		 * assert PERST, stop the link, power off the PHY and deinit the
+		 * controller.  pwrctrl devices are not touched because
+		 * host_init() does not create them while suspended; this runs
+		 * before dw_pcie_host_deinit() would.
+		 */
+		device_set_out_band_wakeup(dev);
+		qcom_pcie_stop_link_and_deinit(pcie);
+		pcie->pci->suspended = true;
+		stopped_here = true;
+	}
 
-		ret = icc_disable(pcie->icc_cpu);
-		if (ret)
-			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
+	if (pcie->pci->suspended) {
+		int mem_ret, cpu_ret;
+
+		/*
+		 * A wakeup-enabled downstream device can propagate its wakeup
+		 * path here even after the link and PHY have been stopped.
+		 * Wakeup is out of band in this state, so genpd can power off
+		 * the controller's domain despite the inherited wakeup path.
+		 */
+		device_set_out_band_wakeup(dev);
+
+		mem_ret = icc_disable(pcie->icc_mem);
+		if (mem_ret)
+			dev_err(dev, "Failed to disable PCIe-MEM interconnect path: %d\n",
+				mem_ret);
+
+		cpu_ret = icc_disable(pcie->icc_cpu);
+		if (cpu_ret)
+			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n",
+				cpu_ret);
 
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+
+		/*
+		 * When we stopped the link ourselves the controller is already
+		 * in the suspended state, so resume_noirq() will restore it;
+		 * do not abort the suspend on an ICC error.  Otherwise keep
+		 * propagating the first error to PM core.
+		 */
+		ret = stopped_here ? 0 : (mem_ret ? mem_ret : cpu_ret);
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path

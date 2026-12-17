@@ -65,7 +65,20 @@
 /* timeout in frames waiting for frame done */
 #define DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES 5
 
+/*
+ * Seamless switching waits for the active scan-out window. One 30 Hz frame
+ * is 33.3 ms; 40 retries with usleep_range(1000, 1200) bound that wait to
+ * ~48 ms (40 * 1.2 ms, ~40 ms typical) without busy-spinning. Combined with
+ * the N81A 60 Hz -> non-120 Hz extra vblank wait (~33 ms at 30 Hz), a single
+ * seamless commit can hold the panel mode_lock for ~80 ms worst case.
+ */
+#define DPU_ENCODER_SEAMLESS_ACTIVE_RETRIES	40
+
 static void dpu_encoder_seamless_kickoff_pre(
+		struct drm_encoder *drm_enc,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode);
+static void dpu_encoder_seamless_pre_kickoff(
 		struct drm_encoder *drm_enc,
 		const struct drm_display_mode *old_mode,
 		const struct drm_display_mode *new_mode);
@@ -2262,14 +2275,14 @@ static int dpu_encoder_seamless_wait_for_active(
 		if (line < 0)
 			continue;
 
-		for (retry = 0; retry < 15; retry++) {
+		for (retry = 0; retry < DPU_ENCODER_SEAMLESS_ACTIVE_RETRIES; retry++) {
 			if (line > active_start && line < active_end)
 				break;
-			udelay(2000);
+			usleep_range(1000, 1200);
 			line = phys->ops.get_line_count(phys);
 		}
 
-		if (retry == 15)
+		if (retry == DPU_ENCODER_SEAMLESS_ACTIVE_RETRIES)
 			return -ETIMEDOUT;
 	}
 
@@ -2315,6 +2328,24 @@ static void dpu_encoder_seamless_kickoff_pre(
 		if (ret)
 			DPU_ERROR("failed to wait for video active: %d\n", ret);
 	}
+
+	/*
+	 * Real ordering of a seamless commit is:
+	 *   1. panel pre-kickoff command (old timing still running),
+	 *   2. N81A 60 Hz -> non-120 Hz only: wait one vblank + active window,
+	 *   3. latch DSI timing (TIMING_FLUSH) and arm DPU INTF timing flushes,
+	 *   4. caller triggers CTL_FLUSH,
+	 *   5. panel post-kickoff command (0xB2/0xB3) after the physical
+	 *      encoders have kicked off.
+	 *
+	 * The failing part of the DSI timing update (TIMING_DB_MODE=1 and the
+	 * shadow register writes) was already validated in
+	 * dpu_kms_prepare_commit(); only this final flush write is deferred
+	 * here so DSI and DPU timing never diverge on an error path.
+	 */
+	if (msm_dsi)
+		msm_dsi_manager_seamless_timing_flush(msm_dsi);
+	dpu_encoder_seamless_pre_kickoff(drm_enc, old_mode, new_mode);
 }
 
 bool dpu_encoder_seamless_mode_valid(struct drm_encoder *drm_enc,
@@ -2343,9 +2374,9 @@ int dpu_encoder_prepare_seamless_mode(struct drm_encoder *drm_enc,
 						 &crtc_state->adjusted_mode);
 }
 
-void dpu_encoder_seamless_pre_kickoff(struct drm_encoder *drm_enc,
-				      const struct drm_display_mode *old_mode,
-				      const struct drm_display_mode *new_mode)
+static void dpu_encoder_seamless_pre_kickoff(struct drm_encoder *drm_enc,
+					     const struct drm_display_mode *old_mode,
+					     const struct drm_display_mode *new_mode)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);

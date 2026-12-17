@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of_device.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/usb/typec_mux.h>
@@ -454,6 +455,19 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 
 		ucsi->port_orientation[port] = desc;
 	}
+
+	/*
+	 * UCSI notifications carry cable attach/detach, PD state changes and
+	 * connector updates.  Mark the auxiliary device wakeup capable so
+	 * pmic_glink reports them as hard wakeups and delivers them
+	 * immediately over system sleep.  No filter is installed, so every
+	 * UCSI notification is a wakeup event; this changes the default for
+	 * all pmic_glink platforms, and userspace can still disable it via
+	 * /sys/.../power/wakeup.
+	 */
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
 
 	ucsi->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_USBC,
 						    pmic_glink_ucsi_callback,

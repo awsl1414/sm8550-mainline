@@ -242,5 +242,7 @@ bool a6xx_gmu_sptprac_is_on(struct a6xx_gmu *gmu);
 bool a6xx_gmu_scales_bw(struct a6xx_gmu *gmu);
 void a6xx_sptprac_disable(struct a6xx_gmu *gmu);
 int a6xx_sptprac_enable(struct a6xx_gmu *gmu);
+void a6xx_gmu_clear_warm_boot_marker(struct a6xx_gmu *gmu);
+bool a6xx_gmu_wait_for_fault_coredump(struct a6xx_gmu *gmu, bool *timed_out);
 
 #endif

@@ -7,22 +7,29 @@
 #include <linux/auxiliary_bus.h>
 #include <linux/devm-helpers.h>
 #include <linux/hex.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/soc/qcom/qcom_battmgr.h>
 #include <linux/soc/qcom/pdr.h>
 #include <linux/soc/qcom/pmic_glink.h>
+#include <linux/spinlock.h>
 #include <linux/math.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/units.h>
+#include <linux/workqueue.h>
 
 #define BATTMGR_CHEMISTRY_LEN	4
 #define BATTMGR_STRING_LEN	128
+#define BATTMGR_NO_PROPERTY	(-1)
+#define BATTMGR_MAX_STALE_REQUESTS	8
 
 enum qcom_battmgr_variant {
 	QCOM_BATTMGR_SC8280XP,
@@ -115,6 +122,8 @@ enum qcom_battmgr_variant {
 #define BATTMGR_XM_PROPERTY_SET		0x51
 
 #define BATTMGR_XM_KEYBOARD_PLUGIN		0xe4
+#define BATTMGR_XM_KEYBOARD_SYNC_MAX_RETRIES	10
+#define BATTMGR_XM_KEYBOARD_SYNC_RETRY_MS	500
 
 /* Xiaomi battery properties used by the vendor qti_battery_charger driver. */
 #define XM_BATT_VERIFY_DIGEST			0x01
@@ -157,13 +166,35 @@ enum qcom_battmgr_variant {
 #define XM_BATT_PEN_TX_SS			0x5a
 #define XM_BATT_PEN_PLACE_ERR			0x5b
 #define XM_BATT_PEN_FAKE_SS			0x5c
-#define XM_BATT_FG1_RM				0x8a
-#define XM_BATT_FG1_FCC			0x8b
+/* Dual fuel-gauge remaining/full-charge capacity, in uAh (vendor IDs). */
+#define XM_BATT_FG1_RM				0x86
+#define XM_BATT_FG1_FCC			0x87
 #define XM_BATT_FG_FAST_CHARGE			0x8f
 #define XM_BATT_SLAVE_AUTHENTIC		0xa5
-#define XM_BATT_FG2_RM				0xa6
-#define XM_BATT_FG2_FCC			0xa7
+#define XM_BATT_FG2_RM				0x9e
+#define XM_BATT_FG2_FCC			0x9f
+/*
+ * Vendor XM_PROP_CHARGING_SUSPEND_BATTERY: enum xm_property_id entry 219
+ * after XM_PROP_FG_VENDOR_ID = 216 and XM_PROP_DAM_OVPGATE = 218 in
+ * LineageOS/android_kernel_xiaomi_sm8550
+ * drivers/power/supply/qti_battery_charger.c.  Confirmed on the sheng
+ * firmware: setting it inhibits charging and the status/current reports
+ * follow once read back.
+ */
+#define XM_BATT_CHARGING_SUSPEND_BATTERY		0xdb
 #define XM_BATT_PPS_PTF			0xe7
+
+/* Watch for threshold crossings while the host is awake. */
+#define XIAOMI_CHARGE_CTRL_POLL			(10 * HZ)
+#define XIAOMI_CHARGE_CTRL_POLL_DISCHARGING	(120 * HZ)
+#define XIAOMI_CHARGE_CTRL_NOTIFY_DELAY		HZ
+#define XIAOMI_CHARGE_CTRL_CLEANUP_TIMEOUT	msecs_to_jiffies(200)
+
+enum qcom_battmgr_charge_inhibit {
+	QCOM_BATTMGR_INHIBIT_RELEASED,
+	QCOM_BATTMGR_INHIBIT_UNKNOWN,
+	QCOM_BATTMGR_INHIBIT_ACTIVE,
+};
 
 struct qcom_battmgr_enable_request {
 	struct pmic_glink_hdr hdr;
@@ -395,10 +426,24 @@ struct qcom_battmgr {
 
 	enum qcom_battmgr_unit unit;
 
+	/* The receive callback and PDR run outside the request mutex. */
+	spinlock_t response_lock;
 	int error;
 	struct completion ack;
+	u32 request_opcode;
+	int request_property;
+	bool request_pending;
+	bool request_stale_seen;
+	unsigned int service_generation;
+	struct {
+		u32 opcode;
+		int property;
+	} stale_requests[BATTMGR_MAX_STALE_REQUESTS];
+	unsigned int stale_request_count;
 
 	bool service_up;
+	bool stopping;
+	bool quiesce_external;
 
 	struct qcom_battmgr_info info;
 	struct qcom_battmgr_status status;
@@ -406,14 +451,26 @@ struct qcom_battmgr {
 	struct qcom_battmgr_usb usb;
 	struct qcom_battmgr_wireless wireless;
 
-	bool xiaomi_prop_pending;
-	unsigned int xiaomi_prop;
 	u32 xiaomi_prop_value;
 	u8 xiaomi_prop_data[32];
 	size_t xiaomi_prop_data_len;
 	u8 xiaomi_verify_slave;
 
+	bool xiaomi_charge_ctrl;
+	bool charge_ctrl_hold;
+	bool charge_ctrl_stopping;
+	enum qcom_battmgr_charge_inhibit charge_inhibit;
+	unsigned int charge_inhibit_generation;
+	unsigned int charge_ctrl_start;
+	unsigned int charge_ctrl_end;
+	unsigned long charge_ctrl_next_notification;
+	struct delayed_work charge_ctrl_work;
+	/* Serializes software thresholds and charger inhibit state. */
+	struct mutex charge_ctrl_lock;
+
 	struct work_struct enable_work;
+	struct delayed_work xiaomi_keyboard_work;
+	unsigned int xiaomi_keyboard_retries;
 
 	/*
 	 * @lock is used to prevent concurrent power supply requests to the
@@ -423,87 +480,364 @@ struct qcom_battmgr {
 };
 
 static struct qcom_battmgr *xiaomi_battmgr;
+/*
+ * The Xiaomi keyboard plugin state is cached outside struct qcom_battmgr so
+ * early-boot HID notifications survive until the charger service comes up.
+ * Both fields are protected by xiaomi_battmgr_lock and persist across a
+ * battery manager re-probe until replaced by a new HID notification.
+ */
+static bool xiaomi_keyboard_attached;
+static bool xiaomi_keyboard_state_valid;
 static DEFINE_MUTEX(xiaomi_battmgr_lock);
 
-static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len)
+static void qcom_battmgr_add_stale_locked(struct qcom_battmgr *battmgr,
+					  unsigned int opcode, int property)
 {
-	unsigned long left;
-	int ret;
+	unsigned int i;
 
-	reinit_completion(&battmgr->ack);
+	for (i = 0; i < battmgr->stale_request_count; i++) {
+		if (battmgr->stale_requests[i].opcode == opcode &&
+		    battmgr->stale_requests[i].property == property)
+			return;
+	}
 
-	battmgr->error = 0;
+	if (battmgr->stale_request_count == BATTMGR_MAX_STALE_REQUESTS) {
+		memmove(&battmgr->stale_requests[0],
+			&battmgr->stale_requests[1],
+			sizeof(battmgr->stale_requests[0]) *
+			(BATTMGR_MAX_STALE_REQUESTS - 1));
+		battmgr->stale_request_count--;
+	}
 
-	ret = pmic_glink_send(battmgr->client, data, len);
-	if (ret < 0)
-		return ret;
-
-	left = wait_for_completion_timeout(&battmgr->ack, HZ);
-	if (!left)
-		return -ETIMEDOUT;
-
-	return battmgr->error;
+	battmgr->stale_requests[battmgr->stale_request_count].opcode = opcode;
+	battmgr->stale_requests[battmgr->stale_request_count].property = property;
+	battmgr->stale_request_count++;
 }
 
-static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
-					 int property, u32 value)
+static bool qcom_battmgr_take_stale_locked(struct qcom_battmgr *battmgr,
+					   unsigned int opcode, int property)
+{
+	unsigned int i;
+
+	for (i = 0; i < battmgr->stale_request_count; i++) {
+		if (battmgr->stale_requests[i].opcode == opcode &&
+		    battmgr->stale_requests[i].property == property) {
+			battmgr->stale_requests[i] =
+				battmgr->stale_requests[battmgr->stale_request_count - 1];
+			battmgr->stale_request_count--;
+			return true;
+		}
+	}
+
+	return false;
+}
+
+static void qcom_battmgr_clear_stale_locked(struct qcom_battmgr *battmgr)
+{
+	battmgr->stale_request_count = 0;
+}
+
+static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, size_t len,
+				   int property, unsigned long timeout, bool internal)
+{
+	const struct pmic_glink_hdr *hdr = data;
+	unsigned int opcode = le32_to_cpu(hdr->opcode);
+	bool add_stale;
+	int ret;
+
+	lockdep_assert_held(&battmgr->lock);
+	if (battmgr->stopping ||
+	    (READ_ONCE(battmgr->quiesce_external) && !internal))
+		return -ENODEV;
+
+	scoped_guard(spinlock_irqsave, &battmgr->response_lock) {
+		if (!battmgr->service_up)
+			return -EAGAIN;
+
+		reinit_completion(&battmgr->ack);
+		battmgr->error = 0;
+		battmgr->request_opcode = opcode;
+		battmgr->request_property = property;
+		battmgr->request_pending = true;
+		battmgr->request_stale_seen = false;
+	}
+
+	ret = pmic_glink_send(battmgr->client, data, len);
+	if (!ret)
+		wait_for_completion_timeout(&battmgr->ack, timeout);
+
+	guard(spinlock_irqsave)(&battmgr->response_lock);
+	if (battmgr->request_pending) {
+		add_stale = !ret && !battmgr->request_stale_seen;
+		battmgr->request_pending = false;
+		if (add_stale)
+			qcom_battmgr_add_stale_locked(battmgr, opcode, property);
+		if (!ret)
+			ret = -ETIMEDOUT;
+		return ret;
+	}
+
+	return battmgr->error > 0 ? -EIO : battmgr->error;
+}
+
+static int qcom_battmgr_request(struct qcom_battmgr *battmgr, void *data, size_t len, int property)
+{
+	return qcom_battmgr_do_request(battmgr, data, len, property, HZ, false);
+}
+
+/*
+ * Xiaomi's vendor qti_battery_charger enum battery_property_id inserts
+ * BATT_CONSTANT_CURRENT (12) after BATT_CHG_CTRL_LIM_MAX (11), shifting
+ * every later regular battery property ID by one.  Translate driver IDs
+ * to firmware IDs on requests and back on replies from the same table so
+ * request matching and response decoding cannot drift.
+ *
+ * Source: LineageOS/android_kernel_xiaomi_sm8550
+ * drivers/power/supply/qti_battery_charger.c, enum battery_property_id.
+ */
+static const struct qcom_battmgr_bat_prop_id {
+	u8 driver;
+	u8 firmware;
+} xiaomi_bat_prop_map[] = {
+	{ BATT_TEMP,			BATT_TEMP + 1 },
+	{ BATT_TECHNOLOGY,		BATT_TECHNOLOGY + 1 },
+	{ BATT_CHG_COUNTER,		BATT_CHG_COUNTER + 1 },
+	{ BATT_CYCLE_COUNT,		BATT_CYCLE_COUNT + 1 },
+	{ BATT_CHG_FULL_DESIGN,		BATT_CHG_FULL_DESIGN + 1 },
+	{ BATT_CHG_FULL,		BATT_CHG_FULL + 1 },
+	{ BATT_MODEL_NAME,		BATT_MODEL_NAME + 1 },
+	{ BATT_TTF_AVG,			BATT_TTF_AVG + 1 },
+	{ BATT_TTE_AVG,			BATT_TTE_AVG + 1 },
+	{ BATT_RESISTANCE,		BATT_RESISTANCE + 1 },
+	{ BATT_POWER_NOW,		BATT_POWER_NOW + 1 },
+	{ BATT_POWER_AVG,		BATT_POWER_AVG + 1 },
+	{ BATT_CHG_CTRL_EN,		BATT_CHG_CTRL_EN + 1 },
+	{ BATT_CHG_CTRL_START_THR,	BATT_CHG_CTRL_START_THR + 1 },
+	{ BATT_CHG_CTRL_END_THR,	BATT_CHG_CTRL_END_THR + 1 },
+};
+
+static int qcom_battmgr_bat_prop_translate(struct qcom_battmgr *battmgr,
+					   unsigned int property, bool to_firmware)
+{
+	unsigned int i;
+
+	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
+		return property;
+
+	for (i = 0; i < ARRAY_SIZE(xiaomi_bat_prop_map); i++) {
+		if (to_firmware) {
+			if (xiaomi_bat_prop_map[i].driver == property)
+				return xiaomi_bat_prop_map[i].firmware;
+		} else if (xiaomi_bat_prop_map[i].firmware == property) {
+			return xiaomi_bat_prop_map[i].driver;
+		}
+	}
+
+	return property;
+}
+
+static int qcom_battmgr_bat_prop_firmware(struct qcom_battmgr *battmgr, unsigned int property)
+{
+	return qcom_battmgr_bat_prop_translate(battmgr, property, true);
+}
+
+static int qcom_battmgr_bat_prop_driver(struct qcom_battmgr *battmgr, unsigned int property)
+{
+	return qcom_battmgr_bat_prop_translate(battmgr, property, false);
+}
+
+static int qcom_battmgr_message_property(struct qcom_battmgr *battmgr, unsigned int opcode,
+					 const struct qcom_battmgr_message *resp, size_t len)
+{
+	unsigned int property;
+
+	if (len < sizeof(resp->hdr) + sizeof(resp->intval.property))
+		return BATTMGR_NO_PROPERTY;
+
+	switch (opcode) {
+	case BATTMGR_XM_PROPERTY_GET:
+	case BATTMGR_XM_PROPERTY_SET:
+	case BATTMGR_USB_PROPERTY_GET:
+	case BATTMGR_USB_PROPERTY_SET:
+	case BATTMGR_WLS_PROPERTY_GET:
+	case BATTMGR_WLS_PROPERTY_SET:
+		return le32_to_cpu(resp->intval.property);
+	case BATTMGR_BAT_PROPERTY_GET:
+	case BATTMGR_BAT_PROPERTY_SET:
+		property = le32_to_cpu(resp->intval.property);
+		return qcom_battmgr_bat_prop_driver(battmgr, property);
+	default:
+		return BATTMGR_NO_PROPERTY;
+	}
+}
+
+static int qcom_battmgr_request_property_internal(struct qcom_battmgr *battmgr, int opcode,
+						  int property, u32 value, unsigned long timeout,
+						  bool internal)
 {
 	struct qcom_battmgr_property_request request = {
 		.hdr.owner = cpu_to_le32(PMIC_GLINK_OWNER_BATTMGR),
 		.hdr.type = cpu_to_le32(PMIC_GLINK_REQ_RESP),
 		.hdr.opcode = cpu_to_le32(opcode),
 		.battery = cpu_to_le32(0),
-		.property = cpu_to_le32(property),
 		.value = cpu_to_le32(value),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
+	    (opcode == BATTMGR_BAT_PROPERTY_GET || opcode == BATTMGR_BAT_PROPERTY_SET))
+		request.property = cpu_to_le32(qcom_battmgr_bat_prop_firmware(battmgr, property));
+	else
+		request.property = cpu_to_le32(property);
+
+	return qcom_battmgr_do_request(battmgr, &request, sizeof(request), property,
+				       timeout, internal);
 }
 
-static int qcom_battmgr_xiaomi_request_property(struct qcom_battmgr *battmgr, int opcode,
-						int property, u32 value, u32 *out_value)
+static int qcom_battmgr_request_property(struct qcom_battmgr *battmgr, int opcode,
+					 int property, u32 value)
+{
+	return qcom_battmgr_request_property_internal(battmgr, opcode, property, value,
+						      HZ, false);
+}
+
+static int qcom_battmgr_xiaomi_request_property_ex(struct qcom_battmgr *battmgr, int opcode,
+						   int property, u32 value, u32 *out_value,
+						   unsigned long timeout, bool internal)
 {
 	int ret;
 
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return -EOPNOTSUPP;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
 	mutex_lock(&battmgr->lock);
-	battmgr->xiaomi_prop_pending = true;
-	battmgr->xiaomi_prop = property;
 	battmgr->xiaomi_prop_value = 0;
 	battmgr->xiaomi_prop_data_len = 0;
 
-	ret = qcom_battmgr_request_property(battmgr, opcode, property, value);
+	ret = qcom_battmgr_request_property_internal(battmgr, opcode, property, value,
+						     timeout, internal);
 	if (!ret && out_value)
 		*out_value = battmgr->xiaomi_prop_value;
 
-	battmgr->xiaomi_prop_pending = false;
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
 }
 
+static int qcom_battmgr_xiaomi_request_property(struct qcom_battmgr *battmgr, int opcode,
+						int property, u32 value, u32 *out_value)
+{
+	return qcom_battmgr_xiaomi_request_property_ex(battmgr, opcode, property, value,
+						       out_value, HZ, false);
+}
+
+static int qcom_battmgr_sync_keyboard_plugin(struct qcom_battmgr *battmgr, bool reset_retries)
+{
+	unsigned int retries;
+	bool attached;
+	int ret;
+
+	guard(mutex)(&xiaomi_battmgr_lock);
+	if (xiaomi_battmgr != battmgr || !xiaomi_keyboard_state_valid)
+		return 0;
+
+	if (READ_ONCE(battmgr->stopping) || READ_ONCE(battmgr->quiesce_external))
+		return -ENODEV;
+
+	if (reset_retries)
+		battmgr->xiaomi_keyboard_retries = 0;
+
+	attached = xiaomi_keyboard_attached;
+	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
+						   BATTMGR_XM_KEYBOARD_PLUGIN,
+						   attached, NULL);
+	if (!ret) {
+		battmgr->xiaomi_keyboard_retries = 0;
+		dev_dbg(battmgr->dev, "synced Xiaomi keyboard plugin=%u\n", attached);
+		return 0;
+	}
+
+	if (ret == -ENODEV || ret == -EAGAIN || ret == -ECONNRESET) {
+		/*
+		 * Shutdown or service down: stop() disables the work and a
+		 * later service-up replays the cached state via enable_work.
+		 */
+		dev_dbg(battmgr->dev, "deferred Xiaomi keyboard plugin=%u sync: %d\n",
+			attached, ret);
+		return ret;
+	}
+
+	if (battmgr->xiaomi_keyboard_retries++ < BATTMGR_XM_KEYBOARD_SYNC_MAX_RETRIES) {
+		retries = battmgr->xiaomi_keyboard_retries;
+		dev_dbg(battmgr->dev,
+			"failed to sync Xiaomi keyboard plugin=%u (%d), retry %u/%u\n",
+			attached, ret, retries, BATTMGR_XM_KEYBOARD_SYNC_MAX_RETRIES);
+		mod_delayed_work(system_freezable_wq, &battmgr->xiaomi_keyboard_work,
+				 msecs_to_jiffies(BATTMGR_XM_KEYBOARD_SYNC_RETRY_MS));
+	} else {
+		dev_dbg(battmgr->dev,
+			"failed to sync Xiaomi keyboard plugin=%u (%d), retries exhausted\n",
+			attached, ret);
+		battmgr->xiaomi_keyboard_retries = 0;
+	}
+
+	return ret;
+}
+
+static void qcom_battmgr_xiaomi_keyboard_worker(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr,
+						    xiaomi_keyboard_work);
+
+	qcom_battmgr_sync_keyboard_plugin(battmgr, false);
+}
+
+/*
+ * Cache the Xiaomi keyboard plugin state and notify the charger firmware.
+ *
+ * The cached state is replayed on SERVREG_SERVICE_STATE_UP, covering both
+ * cold boot before the ADSP service is up and ADSP PDR restarts, with bounded
+ * delayed-work retries on replay or immediate request timeouts.
+ *
+ * Return: 0 when the state was cached for replay or delivered successfully;
+ * a negative error only when an immediate request failed while the service
+ * was up (except during shutdown, where no retry is scheduled).
+ */
 int qcom_battmgr_set_keyboard_plugin(bool attached)
 {
 	struct qcom_battmgr *battmgr;
 	int ret;
 
-	mutex_lock(&xiaomi_battmgr_lock);
+	guard(mutex)(&xiaomi_battmgr_lock);
+	xiaomi_keyboard_attached = attached;
+	xiaomi_keyboard_state_valid = true;
+
 	battmgr = xiaomi_battmgr;
 	if (!battmgr) {
-		ret = -ENODEV;
-		goto out_unlock;
+		pr_debug("qcom_battmgr: cached Xiaomi keyboard plugin=%u before probe\n",
+			 attached);
+		return 0;
 	}
 
+	battmgr->xiaomi_keyboard_retries = 0;
 	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
 						   BATTMGR_XM_KEYBOARD_PLUGIN,
 						   attached, NULL);
-out_unlock:
-	mutex_unlock(&xiaomi_battmgr_lock);
+	if (!ret) {
+		cancel_delayed_work(&battmgr->xiaomi_keyboard_work);
+		dev_dbg(battmgr->dev, "set Xiaomi keyboard plugin=%u\n", attached);
+	} else if (ret == -EAGAIN || ret == -ECONNRESET) {
+		dev_dbg(battmgr->dev,
+			"cached Xiaomi keyboard plugin=%u, service down\n",
+			attached);
+		ret = 0;
+	} else if (ret != -ENODEV) {
+		dev_dbg(battmgr->dev,
+			"failed to set Xiaomi keyboard plugin=%u (%d), scheduling retry\n",
+			attached, ret);
+		mod_delayed_work(system_freezable_wq, &battmgr->xiaomi_keyboard_work,
+				 msecs_to_jiffies(BATTMGR_XM_KEYBOARD_SYNC_RETRY_MS));
+	}
 
 	return ret;
 }
@@ -517,7 +851,8 @@ static void qcom_battmgr_clear_xiaomi_instance(void *data)
 	mutex_unlock(&xiaomi_battmgr_lock);
 }
 
-static int qcom_battmgr_xiaomi_update_capacity(struct qcom_battmgr *battmgr)
+static int qcom_battmgr_xiaomi_get_fg_capacity(struct qcom_battmgr *battmgr,
+					       unsigned int *capacity)
 {
 	u32 fg1_rm, fg1_fcc, fg2_rm, fg2_fcc;
 	u64 rm, fcc;
@@ -548,11 +883,27 @@ static int qcom_battmgr_xiaomi_update_capacity(struct qcom_battmgr *battmgr)
 	if (!fcc)
 		return -ENODATA;
 
-	battmgr->status.percent = min_t(unsigned int,
-					DIV_ROUND_CLOSEST_ULL(rm * 100, fcc),
-					100);
-
+	*capacity = min_t(u64, DIV_ROUND_CLOSEST_ULL(rm * 100, fcc), 100);
 	return 0;
+}
+
+static int qcom_battmgr_xiaomi_get_capacity(struct qcom_battmgr *battmgr, unsigned int *capacity)
+{
+	int ret;
+
+	ret = qcom_battmgr_xiaomi_get_fg_capacity(battmgr, capacity);
+	if (!ret) {
+		battmgr->status.percent = *capacity;
+		return 0;
+	}
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_CAPACITY, 0);
+	if (ret)
+		return ret;
+
+	*capacity = battmgr->status.percent;
+	return *capacity <= 100 ? 0 : -ENODATA;
 }
 
 static int qcom_battmgr_xiaomi_request_vdm(struct qcom_battmgr *battmgr, int opcode,
@@ -570,19 +921,14 @@ static int qcom_battmgr_xiaomi_request_vdm(struct qcom_battmgr *battmgr, int opc
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return -EOPNOTSUPP;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
 	if (data)
 		memcpy(request.data, data, sizeof(request.data));
 
 	mutex_lock(&battmgr->lock);
-	battmgr->xiaomi_prop_pending = true;
-	battmgr->xiaomi_prop = property;
 	battmgr->xiaomi_prop_value = 0;
 	battmgr->xiaomi_prop_data_len = 0;
 
-	ret = qcom_battmgr_request(battmgr, &request, sizeof(request));
+	ret = qcom_battmgr_request(battmgr, &request, sizeof(request), property);
 	if (!ret && out_data) {
 		if (battmgr->xiaomi_prop_data_len < sizeof(request.data)) {
 			ret = -ENODATA;
@@ -591,7 +937,6 @@ static int qcom_battmgr_xiaomi_request_vdm(struct qcom_battmgr *battmgr, int opc
 		}
 	}
 
-	battmgr->xiaomi_prop_pending = false;
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
@@ -613,19 +958,14 @@ static int qcom_battmgr_xiaomi_request_digest(struct qcom_battmgr *battmgr, int 
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return -EOPNOTSUPP;
 
-	if (!battmgr->service_up)
-		return -EAGAIN;
-
 	if (digest)
 		memcpy(request.digest, digest, sizeof(request.digest));
 
 	mutex_lock(&battmgr->lock);
-	battmgr->xiaomi_prop_pending = true;
-	battmgr->xiaomi_prop = XM_BATT_VERIFY_DIGEST;
 	battmgr->xiaomi_prop_value = 0;
 	battmgr->xiaomi_prop_data_len = 0;
 
-	ret = qcom_battmgr_request(battmgr, &request, sizeof(request));
+	ret = qcom_battmgr_request(battmgr, &request, sizeof(request), XM_BATT_VERIFY_DIGEST);
 	if (!ret && out_digest) {
 		if (battmgr->xiaomi_prop_data_len < sizeof(request.digest)) {
 			ret = -ENODATA;
@@ -635,7 +975,6 @@ static int qcom_battmgr_xiaomi_request_digest(struct qcom_battmgr *battmgr, int 
 		}
 	}
 
-	battmgr->xiaomi_prop_pending = false;
 	mutex_unlock(&battmgr->lock);
 
 	return ret;
@@ -650,7 +989,7 @@ static int qcom_battmgr_update_status(struct qcom_battmgr *battmgr)
 		.battery_id = cpu_to_le32(0),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
@@ -662,7 +1001,7 @@ static int qcom_battmgr_update_info(struct qcom_battmgr *battmgr)
 		.battery_id = cpu_to_le32(0),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
@@ -675,7 +1014,7 @@ static int qcom_battmgr_update_charge_time(struct qcom_battmgr *battmgr)
 		.percent = cpu_to_le32(100),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr)
@@ -688,7 +1027,7 @@ static int qcom_battmgr_update_discharge_time(struct qcom_battmgr *battmgr)
 		.rate = cpu_to_le32(0),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static const u8 sm8350_bat_prop_map[] = {
@@ -727,13 +1066,6 @@ static int qcom_battmgr_bat_sm8350_update(struct qcom_battmgr *battmgr,
 		return -EINVAL;
 
 	prop = sm8350_bat_prop_map[psp];
-
-	if (battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
-	    psp == POWER_SUPPLY_PROP_CAPACITY) {
-		ret = qcom_battmgr_xiaomi_update_capacity(battmgr);
-		if (!ret)
-			return 0;
-	}
 
 	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, prop, 0);
@@ -787,10 +1119,28 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 {
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	enum qcom_battmgr_unit unit = battmgr->unit;
+	unsigned int capacity;
 	int ret;
 
-	if (!battmgr->service_up)
+	if (battmgr->xiaomi_charge_ctrl &&
+	    (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	     psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)) {
+		guard(mutex)(&battmgr->charge_ctrl_lock);
+		val->intval = psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ?
+			      battmgr->charge_ctrl_start : battmgr->charge_ctrl_end;
+		return 0;
+	}
+
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8550 && psp == POWER_SUPPLY_PROP_CAPACITY) {
+		ret = qcom_battmgr_xiaomi_get_capacity(battmgr, &capacity);
+		if (ret)
+			return ret;
+		val->intval = capacity;
+		return 0;
+	}
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
 	    battmgr->variant == QCOM_BATTMGR_X1E80100)
@@ -803,6 +1153,11 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		val->intval = battmgr->status.status;
+		if (val->intval == POWER_SUPPLY_STATUS_CHARGING &&
+		    READ_ONCE(battmgr->charge_inhibit) == QCOM_BATTMGR_INHIBIT_ACTIVE &&
+		    READ_ONCE(battmgr->charge_inhibit_generation) ==
+		    READ_ONCE(battmgr->service_generation))
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		val->intval = battmgr->info.charge_type;
@@ -945,7 +1300,7 @@ static int qcom_battmgr_set_charge_control(struct qcom_battmgr *battmgr,
 		.delta_soc = cpu_to_le32(delta_soc),
 	};
 
-	return qcom_battmgr_request(battmgr, &request, sizeof(request));
+	return qcom_battmgr_request(battmgr, &request, sizeof(request), BATTMGR_NO_PROPERTY);
 }
 
 static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr, int start_soc)
@@ -953,6 +1308,7 @@ static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr,
 	u32 target_soc, delta_soc;
 	int ret;
 
+	guard(mutex)(&battmgr->lock);
 	start_soc = clamp(start_soc, CHARGE_CTRL_START_THR_MIN, CHARGE_CTRL_START_THR_MAX);
 
 	/*
@@ -966,19 +1322,17 @@ static int qcom_battmgr_set_charge_start_threshold(struct qcom_battmgr *battmgr,
 		delta_soc = target_soc - start_soc;
 		delta_soc = min_t(u32, delta_soc, CHARGE_CTRL_DELTA_SOC);
 	} else {
-		target_soc =  battmgr->info.charge_ctrl_end;
+		target_soc = battmgr->info.charge_ctrl_end;
 		delta_soc = battmgr->info.charge_ctrl_end - start_soc;
 	}
 
-	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_set_charge_control(battmgr, target_soc, delta_soc);
-	mutex_unlock(&battmgr->lock);
 	if (!ret) {
 		battmgr->info.charge_ctrl_start = start_soc;
 		battmgr->info.charge_ctrl_end = target_soc;
 	}
 
-	return 0;
+	return ret;
 }
 
 static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, int end_soc)
@@ -986,20 +1340,298 @@ static int qcom_battmgr_set_charge_end_threshold(struct qcom_battmgr *battmgr, i
 	u32 delta_soc = CHARGE_CTRL_DELTA_SOC;
 	int ret;
 
+	guard(mutex)(&battmgr->lock);
 	end_soc = clamp(end_soc, CHARGE_CTRL_END_THR_MIN, CHARGE_CTRL_END_THR_MAX);
 
 	if (battmgr->info.charge_ctrl_start && end_soc > battmgr->info.charge_ctrl_start)
 		delta_soc = end_soc - battmgr->info.charge_ctrl_start;
 
-	mutex_lock(&battmgr->lock);
 	ret = qcom_battmgr_set_charge_control(battmgr, end_soc, delta_soc);
-	mutex_unlock(&battmgr->lock);
 	if (!ret) {
 		battmgr->info.charge_ctrl_start = end_soc - delta_soc;
 		battmgr->info.charge_ctrl_end = end_soc;
 	}
 
+	return ret;
+}
+
+static bool qcom_battmgr_is_inhibit_read(unsigned int opcode, int property)
+{
+	return opcode == BATTMGR_XM_PROPERTY_GET &&
+	       property == XM_BATT_CHARGING_SUSPEND_BATTERY;
+}
+
+static bool qcom_battmgr_xiaomi_inhibit_needs_release(struct qcom_battmgr *battmgr)
+{
+	return READ_ONCE(battmgr->charge_inhibit) != QCOM_BATTMGR_INHIBIT_RELEASED ||
+	       READ_ONCE(battmgr->charge_inhibit_generation) !=
+	       READ_ONCE(battmgr->service_generation);
+}
+
+static int qcom_battmgr_xiaomi_set_charge_inhibit(struct qcom_battmgr *battmgr, bool inhibit,
+						  bool internal, unsigned long timeout)
+{
+	unsigned int generation = READ_ONCE(battmgr->service_generation);
+	unsigned int release_generation;
+	u32 value;
+	int ret, release_ret;
+
+	ret = qcom_battmgr_xiaomi_request_property_ex(battmgr, BATTMGR_XM_PROPERTY_GET,
+						      XM_BATT_CHARGING_SUSPEND_BATTERY,
+						      0, &value, timeout, internal);
+	if (!ret && value > 1)
+		ret = -EPROTO;
+	if (ret) {
+		if (!inhibit && qcom_battmgr_xiaomi_inhibit_needs_release(battmgr))
+			goto release_unverified;
+		return ret;
+	}
+
+	if (value != inhibit) {
+		/* The write can take effect before its reply arrives. */
+		WRITE_ONCE(battmgr->charge_inhibit, QCOM_BATTMGR_INHIBIT_UNKNOWN);
+		ret = qcom_battmgr_xiaomi_request_property_ex(battmgr, BATTMGR_XM_PROPERTY_SET,
+							      XM_BATT_CHARGING_SUSPEND_BATTERY,
+							      inhibit, NULL, timeout, internal);
+		if (ret)
+			goto release_unverified;
+
+		ret = qcom_battmgr_xiaomi_request_property_ex(battmgr, BATTMGR_XM_PROPERTY_GET,
+							      XM_BATT_CHARGING_SUSPEND_BATTERY,
+							      0, &value, timeout, internal);
+		if (ret)
+			goto release_unverified;
+		if (value != inhibit) {
+			ret = -EIO;
+			goto release_unverified;
+		}
+	}
+
+	if (generation != READ_ONCE(battmgr->service_generation)) {
+		ret = -EAGAIN;
+		goto release_unverified;
+	}
+
+	WRITE_ONCE(battmgr->charge_inhibit_generation, generation);
+	WRITE_ONCE(battmgr->charge_inhibit, inhibit ? QCOM_BATTMGR_INHIBIT_ACTIVE :
+						    QCOM_BATTMGR_INHIBIT_RELEASED);
 	return 0;
+
+release_unverified:
+	/* The firmware may have stopped the charger before the reply was lost. */
+	WRITE_ONCE(battmgr->charge_inhibit, QCOM_BATTMGR_INHIBIT_UNKNOWN);
+	release_generation = READ_ONCE(battmgr->service_generation);
+	release_ret = qcom_battmgr_xiaomi_request_property_ex(battmgr,
+							      BATTMGR_XM_PROPERTY_SET,
+							      XM_BATT_CHARGING_SUSPEND_BATTERY,
+							      0, NULL, timeout, internal);
+	if (!release_ret && release_generation == READ_ONCE(battmgr->service_generation)) {
+		WRITE_ONCE(battmgr->charge_inhibit_generation, release_generation);
+		WRITE_ONCE(battmgr->charge_inhibit, QCOM_BATTMGR_INHIBIT_RELEASED);
+	} else if (release_ret && release_ret != -EAGAIN && release_ret != -ENODEV) {
+		dev_warn_ratelimited(battmgr->dev,
+				     "failed to release unverified charge inhibit: %d\n",
+				     release_ret);
+	}
+	return ret;
+}
+
+static int qcom_battmgr_xiaomi_charge_source_online(struct qcom_battmgr *battmgr, bool *online)
+{
+	int ret;
+
+	guard(mutex)(&battmgr->lock);
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_GET, BATT_STATUS, 0);
+	if (ret)
+		return ret;
+
+	if (battmgr->status.status != POWER_SUPPLY_STATUS_DISCHARGING) {
+		*online = true;
+		return 0;
+	}
+
+	ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_GET, USB_ONLINE, 0);
+	if (!ret)
+		*online = battmgr->usb.online;
+
+	return ret;
+}
+
+static int qcom_battmgr_xiaomi_apply_charge_thresholds(struct qcom_battmgr *battmgr,
+						       unsigned int start, unsigned int end,
+						       bool *hold, unsigned long *delay)
+{
+	unsigned int capacity;
+	bool online;
+	int ret;
+
+	/*
+	 * end=100 releases the limit but keeps any user-chosen start value;
+	 * re-enabling a lower end later reuses that start as hysteresis.
+	 */
+	if (end == CHARGE_CTRL_END_THR_MAX) {
+		*hold = false;
+		if (qcom_battmgr_xiaomi_inhibit_needs_release(battmgr))
+			return qcom_battmgr_xiaomi_set_charge_inhibit(battmgr, false,
+								      false, HZ);
+		return 0;
+	}
+
+	ret = qcom_battmgr_xiaomi_charge_source_online(battmgr, &online);
+	if (ret)
+		return ret;
+
+	if (!online)
+		*delay = XIAOMI_CHARGE_CTRL_POLL_DISCHARGING;
+
+	if (online || *hold) {
+		ret = qcom_battmgr_xiaomi_get_capacity(battmgr, &capacity);
+		if (ret)
+			return ret;
+
+		/* Keep inhibiting until the pack drops to start after a hold. */
+		*hold = (online && capacity >= end) || (*hold && capacity > start);
+	}
+
+	if (online || (!*hold && qcom_battmgr_xiaomi_inhibit_needs_release(battmgr)))
+		return qcom_battmgr_xiaomi_set_charge_inhibit(battmgr, *hold, false, HZ);
+
+	return 0;
+}
+
+static bool qcom_battmgr_xiaomi_charge_ctrl_needed(struct qcom_battmgr *battmgr)
+{
+	return READ_ONCE(battmgr->charge_ctrl_end) < CHARGE_CTRL_END_THR_MAX ||
+	       qcom_battmgr_xiaomi_inhibit_needs_release(battmgr);
+}
+
+static bool qcom_battmgr_xiaomi_charge_ctrl_active(struct qcom_battmgr *battmgr)
+{
+	return battmgr->xiaomi_charge_ctrl &&
+	       !READ_ONCE(battmgr->stopping) && !READ_ONCE(battmgr->quiesce_external) &&
+	       qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr);
+}
+
+static void qcom_battmgr_xiaomi_schedule_charge_ctrl(struct qcom_battmgr *battmgr)
+{
+	if (qcom_battmgr_xiaomi_charge_ctrl_active(battmgr))
+		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, 0);
+}
+
+static int qcom_battmgr_xiaomi_set_charge_threshold(struct qcom_battmgr *battmgr,
+						    enum power_supply_property psp, int threshold)
+{
+	unsigned long delay = XIAOMI_CHARGE_CTRL_POLL;
+	unsigned int start, end;
+	bool hold;
+	int ret;
+
+	guard(mutex)(&battmgr->charge_ctrl_lock);
+	if (battmgr->charge_ctrl_stopping)
+		return -ENODEV;
+
+	start = battmgr->charge_ctrl_start;
+	end = battmgr->charge_ctrl_end;
+
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD) {
+		start = clamp(threshold, CHARGE_CTRL_START_THR_MIN, CHARGE_CTRL_START_THR_MAX);
+		if (start >= end)
+			return -EINVAL;
+	} else {
+		end = clamp(threshold, CHARGE_CTRL_END_THR_MIN, CHARGE_CTRL_END_THR_MAX);
+		/* An end-only write must work with the default start threshold. */
+		if (end <= start)
+			start = end - CHARGE_CTRL_DELTA_SOC;
+	}
+
+	/* Raising end clears the hold hysteresis; lowering it preserves it. */
+	hold = battmgr->charge_ctrl_hold && end <= battmgr->charge_ctrl_end;
+	ret = qcom_battmgr_xiaomi_apply_charge_thresholds(battmgr, start, end, &hold, &delay);
+	if (ret) {
+		/*
+		 * Do not commit the new software thresholds; reconcile the
+		 * previous ones from the work item.
+		 */
+		qcom_battmgr_xiaomi_schedule_charge_ctrl(battmgr);
+		return ret;
+	}
+
+	battmgr->charge_ctrl_hold = hold;
+	battmgr->charge_ctrl_start = start;
+	WRITE_ONCE(battmgr->charge_ctrl_end, end);
+	if (qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr))
+		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, delay);
+	else
+		cancel_delayed_work(&battmgr->charge_ctrl_work);
+	power_supply_changed(battmgr->bat_psy);
+
+	return 0;
+}
+
+static void qcom_battmgr_xiaomi_charge_ctrl_work(struct work_struct *work)
+{
+	struct qcom_battmgr *battmgr = container_of(to_delayed_work(work),
+						    struct qcom_battmgr, charge_ctrl_work);
+	unsigned long delay = XIAOMI_CHARGE_CTRL_POLL;
+	enum qcom_battmgr_charge_inhibit previous;
+	bool hold;
+	int ret;
+
+	guard(mutex)(&battmgr->charge_ctrl_lock);
+	if (battmgr->charge_ctrl_stopping || READ_ONCE(battmgr->quiesce_external) ||
+	    !READ_ONCE(battmgr->service_up) || !qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr))
+		return;
+
+	previous = READ_ONCE(battmgr->charge_inhibit);
+	hold = battmgr->charge_ctrl_hold;
+	ret = qcom_battmgr_xiaomi_apply_charge_thresholds(battmgr,
+							  battmgr->charge_ctrl_start,
+							  battmgr->charge_ctrl_end,
+							  &hold, &delay);
+	if (!ret)
+		battmgr->charge_ctrl_hold = hold;
+	else if (ret != -EAGAIN && ret != -ENODEV)
+		dev_warn_ratelimited(battmgr->dev,
+				     "failed to reconcile battery charge inhibit: %d\n",
+				     ret);
+	if (previous != READ_ONCE(battmgr->charge_inhibit))
+		power_supply_changed(battmgr->bat_psy);
+
+	if (qcom_battmgr_xiaomi_charge_ctrl_active(battmgr))
+		queue_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, delay);
+}
+
+static void qcom_battmgr_xiaomi_cleanup_charge_ctrl(struct qcom_battmgr *battmgr, bool shutdown)
+{
+	unsigned long timeout = shutdown ? XIAOMI_CHARGE_CTRL_CLEANUP_TIMEOUT : HZ;
+	int ret;
+
+	disable_delayed_work_sync(&battmgr->charge_ctrl_work);
+	guard(mutex)(&battmgr->charge_ctrl_lock);
+	battmgr->charge_ctrl_stopping = true;
+	if (!qcom_battmgr_xiaomi_inhibit_needs_release(battmgr))
+		return;
+	if (!READ_ONCE(battmgr->service_up))
+		return;
+
+	ret = qcom_battmgr_xiaomi_set_charge_inhibit(battmgr, false, true, timeout);
+	if (ret)
+		dev_warn(battmgr->dev,
+			 "could not verify release of charge inhibit: %d\n", ret);
+}
+
+static bool qcom_battmgr_xiaomi_charge_ctrl_notification_due(struct qcom_battmgr *battmgr)
+{
+	bool due = false;
+
+	guard(spinlock_irqsave)(&battmgr->response_lock);
+	if (time_after_eq(jiffies, battmgr->charge_ctrl_next_notification)) {
+		WRITE_ONCE(battmgr->charge_ctrl_next_notification,
+			   jiffies + XIAOMI_CHARGE_CTRL_NOTIFY_DELAY);
+		due = true;
+	}
+
+	return due;
 }
 
 static int qcom_battmgr_charge_control_thresholds_init(struct qcom_battmgr *battmgr)
@@ -1051,13 +1683,19 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
 {
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (battmgr->xiaomi_charge_ctrl)
+			return qcom_battmgr_xiaomi_set_charge_threshold(battmgr, psp,
+									 pval->intval);
 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (battmgr->xiaomi_charge_ctrl)
+			return qcom_battmgr_xiaomi_set_charge_threshold(battmgr, psp,
+									 pval->intval);
 		return qcom_battmgr_set_charge_end_threshold(battmgr, pval->intval);
 	default:
 		return -EINVAL;
@@ -1642,7 +2280,7 @@ static int qcom_battmgr_ac_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	ret = qcom_battmgr_bat_sc8280xp_update(battmgr, psp);
@@ -1707,7 +2345,7 @@ static int qcom_battmgr_usb_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
@@ -1830,7 +2468,7 @@ static int qcom_battmgr_wls_get_property(struct power_supply *psy,
 	struct qcom_battmgr *battmgr = power_supply_get_drvdata(psy);
 	int ret;
 
-	if (!battmgr->service_up)
+	if (!READ_ONCE(battmgr->service_up))
 		return -EAGAIN;
 
 	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
@@ -1892,6 +2530,11 @@ static const struct power_supply_desc sm8350_wls_psy_desc = {
 	.get_property = qcom_battmgr_wls_get_property,
 };
 
+/*
+ * Notification callbacks arrive from the pmic_glink RX path, which may
+ * hold the pmic_glink client lock.  Only use atomic-safe state checks
+ * here and never take the request or charge-control mutexes.
+ */
 static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 				      const struct qcom_battmgr_message *msg,
 				      int len)
@@ -1920,12 +2563,16 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		break;
 	case NOTIF_WLS_PROPERTY:
 		power_supply_changed(battmgr->wls_psy);
-		break;
+		return;
 	default:
 		if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 			dev_err(battmgr->dev, "unknown notification: %#x\n", notification);
-		break;
+		return;
 	}
+
+	if (qcom_battmgr_xiaomi_charge_ctrl_active(battmgr) &&
+	    qcom_battmgr_xiaomi_charge_ctrl_notification_due(battmgr))
+		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, 0);
 }
 
 static void qcom_battmgr_sc8280xp_strcpy(char *dest, const char *src)
@@ -1989,6 +2636,7 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 	if (payload_len < sizeof(__le32)) {
 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
 			 opcode, len);
+		battmgr->error = -ENODATA;
 		return;
 	}
 
@@ -2091,8 +2739,6 @@ static void qcom_battmgr_sc8280xp_callback(struct qcom_battmgr *battmgr,
 		dev_warn(battmgr->dev, "unknown message %#x\n", opcode);
 		break;
 	}
-
-	complete(&battmgr->ack);
 }
 
 static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
@@ -2107,6 +2753,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 	if (payload_len < sizeof(__le32)) {
 		dev_warn(battmgr->dev, "invalid payload length for %#x: %zd\n",
 			 opcode, len);
+		battmgr->error = -ENODATA;
 		return;
 	}
 
@@ -2119,11 +2766,6 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 
-		if (!battmgr->xiaomi_prop_pending || property != battmgr->xiaomi_prop) {
-			dev_dbg(battmgr->dev, "unsolicited Xiaomi property %#x response\n", property);
-			return;
-		}
-
 		if (payload_len == sizeof(resp->intval)) {
 			battmgr->error = le32_to_cpu(resp->intval.result);
 			if (!battmgr->error)
@@ -2131,7 +2773,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 
-		if (payload_len > sizeof(resp->intval.property)) {
+		if (payload_len >= sizeof(resp->intval.property) +
+				    sizeof(resp->intval.value)) {
 			size_t data_len = min_t(size_t,
 						payload_len - sizeof(resp->intval.property),
 						sizeof(battmgr->xiaomi_prop_data));
@@ -2163,14 +2806,8 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 			break;
 		}
 
-		if (battmgr->variant == XIAOMI_BATTMGR_SM8550) {
-			/* Xiaomi added BATT_CONSTANT_CURRENT after BATT_CHG_CTRL_LIM_MAX according
-			 * to their code, but it also seems that two properties got removed?
-			 * Fix properties after BATT_CHG_CTRL_LIM_MAX by decreasing property by 1
-			 */
-			if (property > BATT_CHG_CTRL_LIM_MAX)
-				property--;
-		}
+		if (battmgr->variant == XIAOMI_BATTMGR_SM8550)
+			property = qcom_battmgr_bat_prop_driver(battmgr, property);
 		if (property == BATT_MODEL_NAME) {
 			if (payload_len != sizeof(resp->strval)) {
 				dev_warn(battmgr->dev,
@@ -2190,7 +2827,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 			battmgr->error = le32_to_cpu(resp->intval.result);
 			if (battmgr->error)
-				goto out_complete;
+				return;
 		}
 
 		switch (property) {
@@ -2285,7 +2922,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		battmgr->error = le32_to_cpu(resp->intval.result);
 		if (battmgr->error)
-			goto out_complete;
+			return;
 
 		switch (property) {
 		case USB_ONLINE:
@@ -2326,7 +2963,7 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 
 		battmgr->error = le32_to_cpu(resp->intval.result);
 		if (battmgr->error)
-			goto out_complete;
+			return;
 
 		switch (property) {
 		case WLS_ONLINE:
@@ -2359,23 +2996,91 @@ static void qcom_battmgr_sm8350_callback(struct qcom_battmgr *battmgr,
 		break;
 	}
 
-out_complete:
-	complete(&battmgr->ack);
+}
+
+/*
+ * Only a charger attach while the corresponding supply is still offline is
+ * worth waking the system for; periodic PPS/telemetry property updates and
+ * battery status notifications are held back by pmic_glink and must not wake
+ * it (cable detach is handled by ucsi_glink).  pmic_glink calls this filter
+ * for each notification while the battery manager device may wake the system.
+ */
+static bool qcom_battmgr_is_charger_notification(const void *data, size_t len, void *priv)
+{
+	const struct qcom_battmgr_message *msg = data;
+	struct qcom_battmgr *battmgr = priv;
+	unsigned int notification;
+
+	if (len < sizeof(msg->hdr) + sizeof(msg->notification))
+		return false;
+	if (le32_to_cpu(msg->hdr.opcode) != BATTMGR_NOTIFICATION)
+		return false;
+
+	notification = le32_to_cpu(msg->notification) & 0xff;
+
+	/*
+	 * Wake on charger attach when offline so the charger stack runs, but
+	 * mute periodic PPS/telemetry property updates while already online;
+	 * cable detach is handled by ucsi_glink.  Based on
+	 * Mark8924/sm8550-mainline#2.
+	 */
+	if (notification == NOTIF_USB_PROPERTY)
+		return !READ_ONCE(battmgr->usb.online);
+	if (notification == NOTIF_WLS_PROPERTY)
+		return !READ_ONCE(battmgr->wireless.online);
+
+	return false;
 }
 
 static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 {
-	const struct pmic_glink_hdr *hdr = data;
+	const struct qcom_battmgr_message *resp = data;
 	struct qcom_battmgr *battmgr = priv;
-	unsigned int opcode = le32_to_cpu(hdr->opcode);
+	unsigned long flags;
+	unsigned int opcode;
+	bool retry_charge_ctrl = false;
+	int property;
 
-	if (opcode == BATTMGR_NOTIFICATION)
+	if (len < sizeof(resp->hdr))
+		return;
+
+	opcode = le32_to_cpu(resp->hdr.opcode);
+	if (opcode == BATTMGR_NOTIFICATION) {
 		qcom_battmgr_notification(battmgr, data, len);
-	else if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
-		 battmgr->variant == QCOM_BATTMGR_X1E80100)
+		return;
+	}
+
+	property = qcom_battmgr_message_property(battmgr, opcode, resp, len);
+
+	spin_lock_irqsave(&battmgr->response_lock, flags);
+	if (qcom_battmgr_take_stale_locked(battmgr, opcode, property)) {
+		if (battmgr->request_pending &&
+		    battmgr->request_opcode == opcode &&
+		    battmgr->request_property == property)
+			battmgr->request_stale_seen = true;
+		retry_charge_ctrl = battmgr->xiaomi_charge_ctrl &&
+				    qcom_battmgr_is_inhibit_read(opcode, property);
+		spin_unlock_irqrestore(&battmgr->response_lock, flags);
+		if (retry_charge_ctrl)
+			qcom_battmgr_xiaomi_schedule_charge_ctrl(battmgr);
+		return;
+	}
+
+	if (!battmgr->request_pending || opcode != battmgr->request_opcode ||
+	    property != battmgr->request_property) {
+		spin_unlock_irqrestore(&battmgr->response_lock, flags);
+		return;
+	}
+
+	if (battmgr->variant == QCOM_BATTMGR_SC8280XP ||
+	    battmgr->variant == QCOM_BATTMGR_X1E80100)
 		qcom_battmgr_sc8280xp_callback(battmgr, data, len);
 	else
 		qcom_battmgr_sm8350_callback(battmgr, data, len);
+
+	battmgr->request_pending = false;
+	complete(&battmgr->ack);
+	spin_unlock_irqrestore(&battmgr->response_lock, flags);
 }
 
 static void qcom_battmgr_enable_worker(struct work_struct *work)
@@ -2388,21 +3093,54 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	};
 	int ret;
 
-	ret = qcom_battmgr_request(battmgr, &req, sizeof(req));
-	if (ret)
+	scoped_guard(mutex, &battmgr->lock)
+		ret = qcom_battmgr_request(battmgr, &req, sizeof(req), BATTMGR_NO_PROPERTY);
+	if (ret && ret != -ENODEV && ret != -EAGAIN && ret != -ECONNRESET)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
+	qcom_battmgr_xiaomi_schedule_charge_ctrl(battmgr);
+
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8550)
+		qcom_battmgr_sync_keyboard_plugin(battmgr, true);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
 {
 	struct qcom_battmgr *battmgr = priv;
+	bool up = state == SERVREG_SERVICE_STATE_UP;
+	bool schedule_enable = false;
+	bool cancel_keyboard = false;
 
-	if (state == SERVREG_SERVICE_STATE_UP) {
-		battmgr->service_up = true;
-		schedule_work(&battmgr->enable_work);
-	} else {
-		battmgr->service_up = false;
+	scoped_guard(spinlock_irqsave, &battmgr->response_lock) {
+		if (battmgr->service_up == up)
+			return;
+
+		WRITE_ONCE(battmgr->service_generation,
+			   battmgr->service_generation + 1);
+		WRITE_ONCE(battmgr->service_up, up);
+		qcom_battmgr_clear_stale_locked(battmgr);
+		if (up) {
+			if (!READ_ONCE(battmgr->quiesce_external) &&
+			    !READ_ONCE(battmgr->stopping))
+				schedule_enable = true;
+		} else {
+			cancel_keyboard = true;
+			if (battmgr->request_pending) {
+				battmgr->error = -ECONNRESET;
+				battmgr->request_pending = false;
+				complete(&battmgr->ack);
+			}
+		}
 	}
+
+	/*
+	 * Non-sync cancel is safe here: the worker and the service-up replay
+	 * revalidate the cached state and service state, and stop() disables
+	 * the work synchronously.
+	 */
+	if (cancel_keyboard)
+		cancel_delayed_work(&battmgr->xiaomi_keyboard_work);
+	if (schedule_enable)
+		schedule_work(&battmgr->enable_work);
 }
 
 static const struct of_device_id qcom_battmgr_of_variants[] = {
@@ -2445,7 +3183,20 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	psy_cfg_supply.supplied_to = qcom_battmgr_battery;
 	psy_cfg_supply.num_supplicants = 1;
 
+	/*
+	 * The charger firmware sends periodic status notifications and
+	 * power_supply_changed() reports each one as a wakeup event, which
+	 * aborts suspend-to-idle within minutes.  Disable the wakeup source on
+	 * the battery supply only; the AC/USB/WLS supplies keep theirs because
+	 * a charger attach must still wake the system to start charging.  The
+	 * pmic_glink wakeup filter below gates those to offline attaches.
+	 * Applies to all qcom_battmgr variants; userspace can still override it
+	 * through the power/wakeup sysfs attribute of each supply.
+	 */
+	psy_cfg.no_wakeup_source = true;
+
 	mutex_init(&battmgr->lock);
+	spin_lock_init(&battmgr->response_lock);
 	init_completion(&battmgr->ack);
 
 	match = of_match_device(qcom_battmgr_of_variants, dev->parent);
@@ -2454,10 +3205,22 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	else
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
-	ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
-	if (ret < 0)
-		return dev_err_probe(dev, ret,
-				     "failed to init battery charge control thresholds\n");
+	battmgr->xiaomi_charge_ctrl = battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
+				     device_property_read_bool(dev, "qcom,xiaomi-charge-control");
+	if (battmgr->xiaomi_charge_ctrl) {
+		mutex_init(&battmgr->charge_ctrl_lock);
+		INIT_DELAYED_WORK(&battmgr->charge_ctrl_work,
+				  qcom_battmgr_xiaomi_charge_ctrl_work);
+		battmgr->charge_ctrl_start = CHARGE_CTRL_START_THR_MAX;
+		battmgr->charge_ctrl_end = CHARGE_CTRL_END_THR_MAX;
+		battmgr->charge_inhibit = QCOM_BATTMGR_INHIBIT_UNKNOWN;
+		battmgr->charge_ctrl_next_notification = jiffies;
+	} else {
+		ret = qcom_battmgr_charge_control_thresholds_init(battmgr);
+		if (ret < 0)
+			return dev_err_probe(dev, ret,
+					     "failed to init battery charge control thresholds\n");
+	}
 
 	if (battmgr->variant == XIAOMI_BATTMGR_SM8550) {
 		ret = devm_device_add_group(dev, &qcom_battmgr_xiaomi_attr_group);
@@ -2528,6 +3291,11 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (ret)
 		return ret;
 
+	ret = devm_delayed_work_autocancel(dev, &battmgr->xiaomi_keyboard_work,
+					   qcom_battmgr_xiaomi_keyboard_worker);
+	if (ret)
+		return ret;
+
 	battmgr->client = devm_pmic_glink_client_alloc(dev, PMIC_GLINK_OWNER_BATTMGR,
 						       qcom_battmgr_callback,
 						       qcom_battmgr_pdr_notify,
@@ -2535,10 +3303,74 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 	if (IS_ERR(battmgr->client))
 		return PTR_ERR(battmgr->client);
 
+	/*
+	 * Let pmic_glink wake the system when a charger attach notification
+	 * arrives during suspend-to-idle, so the charger stack runs and
+	 * charging actually starts instead of the device sleeping until the
+	 * power key.  This marks the battmgr auxiliary device wakeup capable
+	 * for all qcom_battmgr variants (userspace can disable it via
+	 * /sys/.../power/wakeup); the filter restricts the wakeup to
+	 * USB/WLS property notifications while the corresponding supply is
+	 * still offline, so periodic PPS/telemetry updates are muted.
+	 */
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+	pmic_glink_client_set_wakeup_filter(battmgr->client,
+					    qcom_battmgr_is_charger_notification);
+
 	pmic_glink_client_register(battmgr->client);
 
 	return 0;
 }
+
+static void qcom_battmgr_stop(struct auxiliary_device *adev, bool shutdown)
+{
+	struct qcom_battmgr *battmgr = auxiliary_get_drvdata(adev);
+
+	/*
+	 * Block external requests and wait for any in-flight request before
+	 * the cleanup below.  Internal requests are still allowed so the
+	 * charge inhibit can be released while sysfs readers get -ENODEV.
+	 */
+	mutex_lock(&battmgr->lock);
+	WRITE_ONCE(battmgr->quiesce_external, true);
+	mutex_unlock(&battmgr->lock);
+
+	disable_delayed_work_sync(&battmgr->xiaomi_keyboard_work);
+
+	if (battmgr->xiaomi_charge_ctrl)
+		qcom_battmgr_xiaomi_cleanup_charge_ctrl(battmgr, shutdown);
+
+	disable_work_sync(&battmgr->enable_work);
+
+	/* Finally reject every request before devres frees the client. */
+	mutex_lock(&battmgr->lock);
+	WRITE_ONCE(battmgr->stopping, true);
+	mutex_unlock(&battmgr->lock);
+}
+
+static void qcom_battmgr_remove(struct auxiliary_device *adev)
+{
+	qcom_battmgr_stop(adev, false);
+}
+
+static void qcom_battmgr_shutdown(struct auxiliary_device *adev)
+{
+	qcom_battmgr_stop(adev, true);
+}
+
+static int qcom_battmgr_resume(struct device *dev)
+{
+	struct qcom_battmgr *battmgr = dev_get_drvdata(dev);
+
+	if (battmgr->xiaomi_charge_ctrl)
+		qcom_battmgr_xiaomi_schedule_charge_ctrl(battmgr);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(qcom_battmgr_pm_ops, NULL, qcom_battmgr_resume);
 
 static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
 	{ .name = "pmic_glink.power-supply", },
@@ -2549,6 +3381,9 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
 static struct auxiliary_driver qcom_battmgr_driver = {
 	.name = "pmic_glink_power_supply",
 	.probe = qcom_battmgr_probe,
+	.remove = qcom_battmgr_remove,
+	.shutdown = qcom_battmgr_shutdown,
+	.driver.pm = pm_sleep_ptr(&qcom_battmgr_pm_ops),
 	.id_table = qcom_battmgr_id_table,
 };
 

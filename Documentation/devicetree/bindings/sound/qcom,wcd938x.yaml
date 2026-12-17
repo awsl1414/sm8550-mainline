@@ -33,6 +33,13 @@ properties:
     maxItems: 1
     deprecated: true
 
+  qcom,mbhc-disable:
+    description:
+      Indicates that the board has no headset jack, so the MBHC (Multi Button
+      Headset Control) block should not be initialized and headset impedance
+      detection and button detection are skipped.
+    type: boolean
+
 required:
   - compatible
 

@@ -197,8 +197,20 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 	 */
 	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
 				      new_crtc_state, i) {
-		if ((old_crtc_state->ctm && !new_crtc_state->ctm) ||
-		    (!old_crtc_state->ctm && new_crtc_state->ctm)) {
+		bool old_has_color_hw, new_has_color_hw;
+
+		/*
+		 * Both ctm and gamma_lut consume a DSPP block, which is reserved
+		 * as a CRTC resource only during a modeset.  Treat a presence
+		 * change of either property as a modeset so the DSPP allocation
+		 * is updated accordingly.
+		 */
+		old_has_color_hw = old_crtc_state->ctm ||
+				   old_crtc_state->gamma_lut;
+		new_has_color_hw = new_crtc_state->ctm ||
+				   new_crtc_state->gamma_lut;
+
+		if (old_has_color_hw != new_has_color_hw) {
 			new_crtc_state->mode_changed = true;
 			state->allow_modeset = true;
 		}

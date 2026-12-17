@@ -33,6 +33,10 @@ properties:
               - qcom,sm8550-pmic-glink
           - const: qcom,pmic-glink
       - items:
+          - const: xiaomi,sm8550-pmic-glink
+          - const: qcom,sm8550-pmic-glink
+          - const: qcom,pmic-glink
+      - items:
           - enum:
               - qcom,hawi-pmic-glink
               - qcom,maili-pmic-glink
@@ -79,6 +83,15 @@ properties:
       - const: charge_limit_end
       - const: charge_limit_delta
 
+  qcom,xiaomi-charge-control:
+    type: boolean
+    description:
+      The charger firmware does not implement the generic Qualcomm
+      charge-control command and instead exposes Xiaomi vendor properties to
+      inhibit charging.  When present the battery manager keeps software
+      charge-control thresholds and drives the firmware inhibit through the
+      Xiaomi vendor property.
+
 patternProperties:
   '^connector@\d$':
     $ref: /schemas/connector/usb-connector.yaml#
@@ -91,7 +104,7 @@ required:
 additionalProperties: false
 
 examples:
-  - |+
+  - |
     pmic-glink {
         compatible = "qcom,sc8280xp-pmic-glink", "qcom,pmic-glink";
 
