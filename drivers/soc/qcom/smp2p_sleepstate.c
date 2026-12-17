@@ -12,10 +12,10 @@
 #include <linux/interrupt.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_irq.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
+#include <linux/property.h>
 #include <linux/soc/qcom/smem_state.h>
 #include <linux/suspend.h>
 
@@ -23,7 +23,6 @@ struct smp2p_sleepstate {
 	struct device *dev;
 	struct qcom_smem_state *state;
 	u32 awake_bit;
-	struct wakeup_source *ws;
 	struct notifier_block pm_nb;
 };
 
@@ -59,16 +58,9 @@ static irqreturn_t smp2p_sleepstate_handler(int irq, void *data)
 {
 	struct smp2p_sleepstate *ss = data;
 
-	__pm_wakeup_event(ss->ws, 200);
+	pm_wakeup_event(ss->dev, 200);
 
 	return IRQ_HANDLED;
-}
-
-static void smp2p_sleepstate_release_ws(void *data)
-{
-	struct smp2p_sleepstate *ss = data;
-
-	wakeup_source_unregister(ss->ws);
 }
 
 static void smp2p_sleepstate_release_notifier(void *data)
@@ -102,22 +94,25 @@ static int smp2p_sleepstate_probe(struct platform_device *pdev)
 
 	smp2p_sleepstate_set_awake(ss, true);
 
-	irq = of_irq_get_byname(dev->of_node, "smp2p-sleepstate-in");
+	irq = platform_get_irq_byname(pdev, "smp2p-sleepstate-in");
 	if (irq < 0)
 		return dev_err_probe(dev, irq, "failed to get the sleepstate IRQ\n");
 
-	/* The source must exist before the IRQ can invoke its handler. */
-	ss->ws = wakeup_source_register(dev, "smp2p-sleepstate");
-	if (!ss->ws)
-		return -ENOMEM;
+	/* The wakeup source must exist before the IRQ can invoke its handler. */
+	if (device_property_read_bool(dev, "wakeup-source")) {
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			return ret;
+	}
 
-	ret = devm_add_action_or_reset(dev, smp2p_sleepstate_release_ws, ss);
-	if (ret)
-		return ret;
-
+	/*
+	 * The entry IRQ is a nested (threaded) interrupt of the parent smp2p
+	 * domain, so it is delivered from the parent handler and is not
+	 * suspended by the IRQ core.  It cannot be armed as a wakeup IRQ of
+	 * its own: the parent SMP2P controller owns the wakeup configuration.
+	 */
 	ret = devm_request_threaded_irq(dev, irq, NULL, smp2p_sleepstate_handler,
-					IRQF_ONESHOT | IRQF_NO_SUSPEND,
-					"smp2p_sleepstate", ss);
+					IRQF_ONESHOT, "smp2p_sleepstate", ss);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to request the sleepstate IRQ\n");
 
@@ -127,7 +122,6 @@ static int smp2p_sleepstate_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register the PM notifier\n");
 
-	/* Reverse devres order: notifier, synchronized IRQ, wakeup source. */
 	return devm_add_action_or_reset(dev, smp2p_sleepstate_release_notifier, ss);
 }
 

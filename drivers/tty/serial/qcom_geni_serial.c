@@ -2116,9 +2116,10 @@ static int qcom_geni_serial_suspend(struct device *dev)
 
 	/*
 	 * Cover the whole transition, including the TTY wakeup path which
-	 * skips shutdown() before force-suspend removes power. This owns a
-	 * separate disable depth from startup()/shutdown(). Keep it masked
-	 * if force-resume fails; a later transition must not nest it again.
+	 * skips shutdown() before force-suspend removes power.  This adds one
+	 * disable depth on top of the one taken by shutdown()/startup() inside
+	 * uart_suspend_port()/uart_resume_port(); the flag prevents nesting it
+	 * again when force-resume fails and the next transition re-enters.
 	 */
 	if (!port->suspend_irq_masked) {
 		disable_irq(uport->irq);

@@ -268,7 +268,12 @@ static void pmic_glink_drop_deferred(struct pmic_glink *pg)
 	pg->num_dropped = 0;
 }
 
-static bool pmic_glink_deferring(struct pmic_glink *pg);
+static bool pmic_glink_deferring(struct pmic_glink *pg)
+{
+	guard(spinlock_irqsave)(&pg->defer_lock);
+
+	return pg->defer;
+}
 
 /*
  * A notification that a client's wakeup filter selects during system sleep
@@ -367,13 +372,6 @@ static void pmic_glink_del_aux_device(struct pmic_glink *pg,
 {
 	auxiliary_device_delete(aux);
 	auxiliary_device_uninit(aux);
-}
-
-static bool pmic_glink_deferring(struct pmic_glink *pg)
-{
-	guard(spinlock_irqsave)(&pg->defer_lock);
-
-	return pg->defer;
 }
 
 static void pmic_glink_state_notify_clients(struct pmic_glink *pg)

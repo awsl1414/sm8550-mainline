@@ -161,10 +161,10 @@ struct qcom_icc_desc {
 	/*
 	 * Optional initial bandwidth floor policy used by
 	 * qcom_icc_aggregate().  When @init_floor_bcm is set the core's
-	 * INT_MAX init floor is kept only for nodes that use that BCM, in the
-	 * buckets in @init_floor_buckets, clamped to @init_floor_value
-	 * (0 keeps the INT_MAX value).  When it is NULL the floor is kept in
-	 * every bucket, which is the legacy behaviour.
+	 * INT_MAX init floor is replaced by @init_floor_value for nodes that
+	 * use that BCM, in the buckets in @init_floor_buckets.  When it is
+	 * NULL the core's INT_MAX floor is kept in every bucket, which is
+	 * the legacy behaviour.
 	 */
 	const char *init_floor_bcm;
 	u32 init_floor_buckets;

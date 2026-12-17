@@ -807,21 +807,25 @@ static int dwc3_qcom_pm_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	qcom->pm_suspended = false;
-
 	ret = dwc3_pm_resume(&qcom->dwc);
+	if (ret)
+		return ret;
+
+	qcom->pm_suspended = false;
 
 	/*
 	 * Apply a VBUS override update from a role switch that came in while
 	 * suspended. Do it after the core has resumed, as resuming the gadget
 	 * enables the override and the role switch is the more recent event.
+	 * Keep it pending if dwc3_pm_resume() fails so a later resume replays
+	 * it.
 	 */
 	if (qcom->vbus_override_pending) {
 		dwc3_qcom_vbus_override_enable(qcom, qcom->vbus_override);
 		qcom->vbus_override_pending = false;
 	}
 
-	return ret;
+	return 0;
 }
 
 static void dwc3_qcom_complete(struct device *dev)

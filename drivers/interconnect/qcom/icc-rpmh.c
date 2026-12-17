@@ -72,22 +72,10 @@ void qcom_icc_pre_aggregate(struct icc_node *node)
 }
 EXPORT_SYMBOL_GPL(qcom_icc_pre_aggregate);
 
-/**
- * qcom_icc_aggregate - aggregate bw for buckets indicated by tag
- * @node: node to aggregate
- * @tag: tag to indicate which buckets to aggregate
- * @avg_bw: new bw to sum aggregate
- * @peak_bw: new bw to max aggregate
- * @agg_avg: existing aggregate avg bw val
- * @agg_peak: existing aggregate peak bw val
- */
 static bool qcom_icc_init_floor_kept(const struct qcom_icc_desc *desc,
 				     const struct qcom_icc_node *qn)
 {
 	size_t i;
-
-	if (!strcmp(desc->init_floor_bcm, "*"))
-		return true;
 
 	for (i = 0; i < qn->num_bcms; i++)
 		if (qn->bcms[i]->name &&
@@ -97,6 +85,15 @@ static bool qcom_icc_init_floor_kept(const struct qcom_icc_desc *desc,
 	return false;
 }
 
+/**
+ * qcom_icc_aggregate - aggregate bw for buckets indicated by tag
+ * @node: node to aggregate
+ * @tag: tag to indicate which buckets to aggregate
+ * @avg_bw: new bw to sum aggregate
+ * @peak_bw: new bw to max aggregate
+ * @agg_avg: existing aggregate avg bw val
+ * @agg_peak: existing aggregate peak bw val
+ */
 int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 		       u32 peak_bw, u32 *agg_avg, u32 *agg_peak)
 {
@@ -113,8 +110,9 @@ int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 
 	/*
 	 * Without a floor policy the initial (INT_MAX) floor set by the core
-	 * is kept in every bucket, as before.  A policy restricts it to one
-	 * BCM and a set of buckets; see struct qcom_icc_desc.
+	 * is kept in every bucket, as before.  A policy restricts the floor
+	 * to nodes that use @init_floor_bcm, in @init_floor_buckets, clamped
+	 * to @init_floor_value; see struct qcom_icc_desc.
 	 */
 	keep_floor = !desc->init_floor_bcm ||
 		     qcom_icc_init_floor_kept(desc, qn);
@@ -129,10 +127,15 @@ int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 		    (!desc->init_floor_bcm ||
 		     (desc->init_floor_buckets & BIT(i))) &&
 		    (node->init_avg || node->init_peak)) {
-			u64 avg_floor = desc->init_floor_value ?
-					desc->init_floor_value : node->init_avg;
-			u64 peak_floor = desc->init_floor_value ?
-					 desc->init_floor_value : node->init_peak;
+			u64 avg_floor, peak_floor;
+
+			if (desc->init_floor_bcm) {
+				avg_floor = desc->init_floor_value;
+				peak_floor = desc->init_floor_value;
+			} else {
+				avg_floor = node->init_avg;
+				peak_floor = node->init_peak;
+			}
 
 			qn->sum_avg[i] = max_t(u64, qn->sum_avg[i], avg_floor);
 			qn->max_peak[i] = max_t(u64, qn->max_peak[i], peak_floor);

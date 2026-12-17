@@ -1219,8 +1219,20 @@ static int __maybe_unused tsens_resume(struct device *dev)
 	return ret;
 }
 
+static void __maybe_unused tsens_complete(struct device *dev)
+{
+	struct tsens_priv *priv = dev_get_drvdata(dev);
+
+	/*
+	 * Restore LOWER interrupts even if the suspend was aborted after
+	 * .prepare without running .resume.
+	 */
+	tsens_restore_lower_irqs(priv);
+}
+
 static const struct dev_pm_ops tsens_pm_ops = {
 	.prepare = pm_sleep_ptr(tsens_prepare),
+	.complete = pm_sleep_ptr(tsens_complete),
 	SET_SYSTEM_SLEEP_PM_OPS(tsens_suspend, tsens_resume)
 };
 

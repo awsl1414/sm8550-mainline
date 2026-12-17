@@ -5,6 +5,8 @@
 #ifndef __SOC_QCOM_PMIC_GLINK_H__
 #define __SOC_QCOM_PMIC_GLINK_H__
 
+#include <linux/types.h>
+
 struct pmic_glink;
 struct pmic_glink_client;
 

@@ -2428,6 +2428,18 @@ static bool qcom_pcie_downstream_d3hot(struct dw_pcie *pci)
 	return state.d3hot;
 }
 
+/*
+ * Stop the link and run the host deinit path for boards without a platform
+ * power state on the root port.  pwrctrl devices were not created while the
+ * host was suspended, so skip that part of qcom_pcie_host_deinit().
+ */
+static void qcom_pcie_stop_link_and_deinit(struct qcom_pcie *pcie)
+{
+	dw_pcie_stop_link(pcie->pci);
+	if (pcie->pci->pp.ops->deinit)
+		pcie->pci->pp.ops->deinit(&pcie->pci->pp);
+}
+
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
@@ -2453,17 +2465,14 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	 */
 	if (!pcie->pci->suspended && qcom_pcie_downstream_d3hot(pcie->pci)) {
 		/*
-		 * This mirrors qcom_pcie_host_deinit() for the boards without
-		 * a platform power state on the root port: assert PERST, stop
-		 * the link, power off the PHY and deinit the controller.  Any
-		 * pwrctrl devices created by host_init are skipped here because
-		 * host_init() refuses to create them while suspended, and this
-		 * path runs before dw_pcie_host_deinit() would.
+		 * For boards without a platform power state on the root port:
+		 * assert PERST, stop the link, power off the PHY and deinit the
+		 * controller.  pwrctrl devices are not touched because
+		 * host_init() does not create them while suspended; this runs
+		 * before dw_pcie_host_deinit() would.
 		 */
 		device_set_out_band_wakeup(dev);
-		dw_pcie_stop_link(pcie->pci);
-		if (pcie->pci->pp.ops->deinit)
-			pcie->pci->pp.ops->deinit(&pcie->pci->pp);
+		qcom_pcie_stop_link_and_deinit(pcie);
 		pcie->pci->suspended = true;
 		stopped_here = true;
 	}

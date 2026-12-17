@@ -1666,7 +1666,9 @@ static void nanosic_wn8030_reload_work(struct work_struct *work)
 			ret);
 
 	/* Wake up keyboard after MCU exits reset */
+	mutex_lock(&nanosic->conn_mutex);
 	nanosic_wn8030_set_kb_power(nanosic, true);
+	mutex_unlock(&nanosic->conn_mutex);
 	schedule_work(&nanosic->input_state_work);
 }
 
@@ -1702,7 +1704,9 @@ static int nanosic_wn8030_resume(struct device *dev)
 		 * unsolicited wake IRQ. Probe it with set_kb_power(true) before
 		 * falling back to a full chip reset and firmware reload.
 		 */
+		mutex_lock(&nanosic->conn_mutex);
 		ret = nanosic_wn8030_set_kb_power(nanosic, true);
+		mutex_unlock(&nanosic->conn_mutex);
 		if (ret) {
 			dev_warn(dev, "timeout waiting for chip resume (%d). Resetting chip...\n",
 				 ret);
@@ -1717,7 +1721,9 @@ static int nanosic_wn8030_resume(struct device *dev)
 		}
 	} else {
 		/* Wake up keyboard after MCU exits sleep */
+		mutex_lock(&nanosic->conn_mutex);
 		nanosic_wn8030_set_kb_power(nanosic, true);
+		mutex_unlock(&nanosic->conn_mutex);
 	}
 
 	schedule_work(&nanosic->input_state_work);
@@ -1781,7 +1787,7 @@ static int nanosic_wn8030_suspend(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(nanosic_wn8030_pm_ops, nanosic_wn8030_suspend, nanosic_wn8030_resume);
 
-static const struct of_device_id __maybe_unused nanosic_wn8030_of_match[] = {
+static const struct of_device_id nanosic_wn8030_of_match[] = {
 	{ .compatible = "nanosic,wn8030-sheng", },
 	{ },
 };
@@ -1790,7 +1796,7 @@ MODULE_DEVICE_TABLE(of, nanosic_wn8030_of_match);
 static struct i2c_driver nanosic_wn8030_driver = {
 	.driver	= {
 		.name = "nanosic_wn8030",
-		.of_match_table = of_match_ptr(nanosic_wn8030_of_match),
+		.of_match_table = nanosic_wn8030_of_match,
 		.pm = pm_sleep_ptr(&nanosic_wn8030_pm_ops),
 	},
 	.probe = nanosic_wn8030_probe,

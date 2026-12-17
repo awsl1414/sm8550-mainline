@@ -73,7 +73,7 @@ static const struct regmap_config fsa4480_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
 	.max_register = FSA4480_MAX_REGISTER,
-	/* Accesses only done under fsa4480->lock */
+	/* Accesses are serialized by fsa4480->lock once the device is live. */
 	.disable_locking = true,
 };
 
@@ -244,40 +244,28 @@ out_error:
 	return ret;
 }
 
+static const struct reg_sequence fsa4480_init_seq[] = {
+	REG_SEQ0(FSA4480_SLOW_L,		0x00),
+	REG_SEQ0(FSA4480_SLOW_R,		0x00),
+	REG_SEQ0(FSA4480_SLOW_MIC,		0x00),
+	REG_SEQ0(FSA4480_SLOW_SENSE,		0x00),
+	REG_SEQ0(FSA4480_SLOW_GND,		0x00),
+	REG_SEQ0(FSA4480_DELAY_L_R,		0x00),
+	REG_SEQ0(FSA4480_DELAY_L_MIC,		0x00),
+	REG_SEQ0(FSA4480_DELAY_L_SENSE,	0x00),
+	REG_SEQ0(FSA4480_DELAY_L_AGND,		0x09),
+	REG_SEQ0(FSA4480_SWITCH_SELECT,	FSA4480_SEL_USB),
+};
+
 static int fsa4480_hw_init(struct fsa4480 *fsa)
 {
 	int ret;
 
-	ret = regmap_write(fsa->regmap, FSA4480_SLOW_L, 0x00);
+	ret = regmap_multi_reg_write(fsa->regmap, fsa4480_init_seq,
+				     ARRAY_SIZE(fsa4480_init_seq));
 	if (ret)
 		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_SLOW_R, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_SLOW_MIC, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_SLOW_SENSE, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_SLOW_GND, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_DELAY_L_R, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_DELAY_L_MIC, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_DELAY_L_SENSE, 0x00);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
-	if (ret)
-		return ret;
-	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
-	if (ret)
-		return ret;
+
 	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
 	if (ret)
 		return ret;

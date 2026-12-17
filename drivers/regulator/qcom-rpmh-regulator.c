@@ -221,7 +221,6 @@ static int rpmh_regulator_send_request(struct rpmh_vreg *vreg,
 	 * suspend-to-idle.  Use the same sync/async style as the active vote
 	 * and propagate failures: the active vote has already been sent, so
 	 * callers can retry/report instead of silently losing the sleep vote.
-	 * Applies to all RPMh regulator platforms.
 	 */
 	if (!ret) {
 		if (wait_for_ack || vreg->always_wait_for_ack)

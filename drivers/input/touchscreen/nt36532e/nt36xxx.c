@@ -1916,6 +1916,7 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	NVT_LOG("Shutdown driver...\n");
 
 	nvt_irq_enable(false);
+	nvt_ts_rails_set(ts, false);
 	if (ts->power_supply_registered) {
 		power_supply_unreg_notifier(&ts->power_supply_notifier);
 		ts->power_supply_registered = false;
@@ -2135,6 +2136,7 @@ MODULE_DEVICE_TABLE(spi, nvt_ts_id);
 
 #ifdef CONFIG_OF
 static struct of_device_id nvt_match_table[] = {
+	{ .compatible = "novatek,nt36532e-ts",},
 	{ .compatible = "novatek,NVT-ts-spi",},
 	{ },
 };

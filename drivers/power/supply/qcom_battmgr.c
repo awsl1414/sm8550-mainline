@@ -177,8 +177,9 @@ enum qcom_battmgr_variant {
  * Vendor XM_PROP_CHARGING_SUSPEND_BATTERY: enum xm_property_id entry 219
  * after XM_PROP_FG_VENDOR_ID = 216 and XM_PROP_DAM_OVPGATE = 218 in
  * LineageOS/android_kernel_xiaomi_sm8550
- * drivers/power/supply/qti_battery_charger.c.  Runtime behavior still
- * needs to be confirmed against the stock sheng firmware.
+ * drivers/power/supply/qti_battery_charger.c.  Confirmed on the sheng
+ * firmware: setting it inhibits charging and the status/current reports
+ * follow once read back.
  */
 #define XM_BATT_CHARGING_SUSPEND_BATTERY		0xdb
 #define XM_BATT_PPS_PTF			0xe7
@@ -542,7 +543,6 @@ static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, siz
 	const struct pmic_glink_hdr *hdr = data;
 	unsigned int opcode = le32_to_cpu(hdr->opcode);
 	bool add_stale;
-	unsigned long left;
 	int ret;
 
 	lockdep_assert_held(&battmgr->lock);
@@ -563,10 +563,8 @@ static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, siz
 	}
 
 	ret = pmic_glink_send(battmgr->client, data, len);
-	if (ret)
-		left = 0;
-	else
-		left = wait_for_completion_timeout(&battmgr->ack, timeout);
+	if (!ret)
+		wait_for_completion_timeout(&battmgr->ack, timeout);
 
 	guard(spinlock_irqsave)(&battmgr->response_lock);
 	if (battmgr->request_pending) {
@@ -618,32 +616,34 @@ static const struct qcom_battmgr_bat_prop_id {
 	{ BATT_CHG_CTRL_END_THR,	BATT_CHG_CTRL_END_THR + 1 },
 };
 
-static int qcom_battmgr_bat_prop_firmware(struct qcom_battmgr *battmgr, unsigned int property)
+static int qcom_battmgr_bat_prop_translate(struct qcom_battmgr *battmgr,
+					   unsigned int property, bool to_firmware)
 {
 	unsigned int i;
 
 	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
 		return property;
 
-	for (i = 0; i < ARRAY_SIZE(xiaomi_bat_prop_map); i++)
-		if (xiaomi_bat_prop_map[i].driver == property)
-			return xiaomi_bat_prop_map[i].firmware;
+	for (i = 0; i < ARRAY_SIZE(xiaomi_bat_prop_map); i++) {
+		if (to_firmware) {
+			if (xiaomi_bat_prop_map[i].driver == property)
+				return xiaomi_bat_prop_map[i].firmware;
+		} else if (xiaomi_bat_prop_map[i].firmware == property) {
+			return xiaomi_bat_prop_map[i].driver;
+		}
+	}
 
 	return property;
 }
 
+static int qcom_battmgr_bat_prop_firmware(struct qcom_battmgr *battmgr, unsigned int property)
+{
+	return qcom_battmgr_bat_prop_translate(battmgr, property, true);
+}
+
 static int qcom_battmgr_bat_prop_driver(struct qcom_battmgr *battmgr, unsigned int property)
 {
-	unsigned int i;
-
-	if (battmgr->variant != XIAOMI_BATTMGR_SM8550)
-		return property;
-
-	for (i = 0; i < ARRAY_SIZE(xiaomi_bat_prop_map); i++)
-		if (xiaomi_bat_prop_map[i].firmware == property)
-			return xiaomi_bat_prop_map[i].driver;
-
-	return property;
+	return qcom_battmgr_bat_prop_translate(battmgr, property, false);
 }
 
 static int qcom_battmgr_message_property(struct qcom_battmgr *battmgr, unsigned int opcode,
@@ -730,7 +730,7 @@ static int qcom_battmgr_xiaomi_request_property(struct qcom_battmgr *battmgr, in
 						       out_value, HZ, false);
 }
 
-static int qcom_battmgr_sync_keyboard_plugin(struct qcom_battmgr *battmgr)
+static int qcom_battmgr_sync_keyboard_plugin(struct qcom_battmgr *battmgr, bool reset_retries)
 {
 	unsigned int retries;
 	bool attached;
@@ -742,6 +742,9 @@ static int qcom_battmgr_sync_keyboard_plugin(struct qcom_battmgr *battmgr)
 
 	if (READ_ONCE(battmgr->stopping) || READ_ONCE(battmgr->quiesce_external))
 		return -ENODEV;
+
+	if (reset_retries)
+		battmgr->xiaomi_keyboard_retries = 0;
 
 	attached = xiaomi_keyboard_attached;
 	ret = qcom_battmgr_xiaomi_request_property(battmgr, BATTMGR_XM_PROPERTY_SET,
@@ -786,7 +789,7 @@ static void qcom_battmgr_xiaomi_keyboard_worker(struct work_struct *work)
 						    struct qcom_battmgr,
 						    xiaomi_keyboard_work);
 
-	qcom_battmgr_sync_keyboard_plugin(battmgr);
+	qcom_battmgr_sync_keyboard_plugin(battmgr, false);
 }
 
 /*
@@ -1502,12 +1505,16 @@ static bool qcom_battmgr_xiaomi_charge_ctrl_needed(struct qcom_battmgr *battmgr)
 	       qcom_battmgr_xiaomi_inhibit_needs_release(battmgr);
 }
 
+static bool qcom_battmgr_xiaomi_charge_ctrl_active(struct qcom_battmgr *battmgr)
+{
+	return battmgr->xiaomi_charge_ctrl &&
+	       !READ_ONCE(battmgr->stopping) && !READ_ONCE(battmgr->quiesce_external) &&
+	       qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr);
+}
+
 static void qcom_battmgr_xiaomi_schedule_charge_ctrl(struct qcom_battmgr *battmgr)
 {
-	if (!battmgr->xiaomi_charge_ctrl || READ_ONCE(battmgr->stopping) ||
-	    READ_ONCE(battmgr->quiesce_external))
-		return;
-	if (qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr))
+	if (qcom_battmgr_xiaomi_charge_ctrl_active(battmgr))
 		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, 0);
 }
 
@@ -1590,8 +1597,7 @@ static void qcom_battmgr_xiaomi_charge_ctrl_work(struct work_struct *work)
 	if (previous != READ_ONCE(battmgr->charge_inhibit))
 		power_supply_changed(battmgr->bat_psy);
 
-	if (qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr) &&
-	    !READ_ONCE(battmgr->stopping) && !READ_ONCE(battmgr->quiesce_external))
+	if (qcom_battmgr_xiaomi_charge_ctrl_active(battmgr))
 		queue_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, delay);
 }
 
@@ -2564,9 +2570,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		return;
 	}
 
-	if (battmgr->xiaomi_charge_ctrl &&
-	    !READ_ONCE(battmgr->stopping) && !READ_ONCE(battmgr->quiesce_external) &&
-	    qcom_battmgr_xiaomi_charge_ctrl_needed(battmgr) &&
+	if (qcom_battmgr_xiaomi_charge_ctrl_active(battmgr) &&
 	    qcom_battmgr_xiaomi_charge_ctrl_notification_due(battmgr))
 		mod_delayed_work(system_freezable_wq, &battmgr->charge_ctrl_work, 0);
 }
@@ -3095,12 +3099,8 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 	qcom_battmgr_xiaomi_schedule_charge_ctrl(battmgr);
 
-	if (battmgr->variant == XIAOMI_BATTMGR_SM8550) {
-		mutex_lock(&xiaomi_battmgr_lock);
-		battmgr->xiaomi_keyboard_retries = 0;
-		mutex_unlock(&xiaomi_battmgr_lock);
-		qcom_battmgr_sync_keyboard_plugin(battmgr);
-	}
+	if (battmgr->variant == XIAOMI_BATTMGR_SM8550)
+		qcom_battmgr_sync_keyboard_plugin(battmgr, true);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
@@ -3206,7 +3206,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 		battmgr->variant = QCOM_BATTMGR_SM8350;
 
 	battmgr->xiaomi_charge_ctrl = battmgr->variant == XIAOMI_BATTMGR_SM8550 &&
-				     of_machine_is_compatible("xiaomi,sheng");
+				     device_property_read_bool(dev, "qcom,xiaomi-charge-control");
 	if (battmgr->xiaomi_charge_ctrl) {
 		mutex_init(&battmgr->charge_ctrl_lock);
 		INIT_DELAYED_WORK(&battmgr->charge_ctrl_work,

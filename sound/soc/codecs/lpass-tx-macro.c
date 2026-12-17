@@ -2437,22 +2437,15 @@ static int tx_macro_runtime_resume(struct device *dev)
 static int __maybe_unused tx_macro_system_suspend(struct device *dev)
 {
 	struct tx_macro *tx = dev_get_drvdata(dev);
-	int ret;
 
-	ret = pm_runtime_force_suspend(dev);
-	if (!ret)
-		lpass_macro_pds_suspend(tx->pds);
-
-	return ret;
+	return lpass_macro_system_suspend(dev, tx->pds);
 }
 
 static int __maybe_unused tx_macro_system_resume(struct device *dev)
 {
 	struct tx_macro *tx = dev_get_drvdata(dev);
 
-	lpass_macro_pds_resume(tx->pds);
-
-	return pm_runtime_force_resume(dev);
+	return lpass_macro_system_resume(dev, tx->pds);
 }
 
 static const struct dev_pm_ops tx_macro_pm_ops = {

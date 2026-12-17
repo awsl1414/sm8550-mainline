@@ -1004,8 +1004,7 @@ static int rpmhpd_aggregate_corner(struct rpmhpd *pd, unsigned int corner)
 	 * votes the active corner as the sleep corner as well; that matches
 	 * what the existing paired-resource path does, and when state_sync
 	 * has not happened yet the highest corner is sent to both sets until
-	 * sync_state lowers it.  Applies to all RPMhPD platforms; validated
-	 * on SM8550/sheng, other SoCs keep the same generic behavior.
+	 * sync_state lowers it.
 	 */
 	if (!peer && pd->active_only)
 		return ret;

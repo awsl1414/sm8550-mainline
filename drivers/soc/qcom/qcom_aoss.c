@@ -634,7 +634,7 @@ static int qmp_probe(struct platform_device *pdev)
 				 "failed to release the APSS CX/DDR QoS holds: %d\n",
 				 ret);
 		else
-			dev_info(&pdev->dev, "released the APSS CX/DDR QoS holds\n");
+			dev_dbg(&pdev->dev, "released the APSS CX/DDR QoS holds\n");
 	}
 
 	ret = qmp_qdss_clk_add(qmp);
