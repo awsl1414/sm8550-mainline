@@ -2129,6 +2129,7 @@ static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs = {
 #endif
 
 static const struct spi_device_id nvt_ts_id[] = {
+	{ "nt36532e-ts", 0 },
 	{ NVT_SPI_NAME, 0 },
 	{ }
 };
