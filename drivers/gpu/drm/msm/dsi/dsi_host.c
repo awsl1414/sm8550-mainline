@@ -166,6 +166,8 @@ struct msm_dsi_host {
 	struct regmap *sfpb;
 
 	struct drm_display_mode *mode;
+	/* vtotal of the DSI timing currently latched in hardware */
+	u32 latched_vtotal;
 	struct drm_dsc_config *dsc;
 	unsigned int dsc_slice_per_pkt;
 
@@ -1217,6 +1219,65 @@ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_VIDEO_DONE, 0);
 }
 
+static bool dsi_use_dma_schedule(struct msm_dsi_host *msm_host, u32 *line_no)
+{
+	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
+	const struct drm_display_mode *mode = msm_host->mode;
+	u32 cur_vtotal, sched_line;
+
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) ||
+	    !msm_host->power_on || !msm_host->enabled || !mode ||
+	    mode->vsync_start <= mode->vdisplay)
+		return false;
+
+	if (cfg_hnd->major != MSM_DSI_VER_MAJOR_6G ||
+	    cfg_hnd->minor < MSM_DSI_6G_VER_MINOR_V2_2_1)
+		return false;
+
+	if (!(dsi_read(msm_host, REG_DSI_STATUS0) &
+	      DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY))
+		return false;
+
+	/*
+	 * Downstream DSI 6G v2.2+ schedules command DMA with
+	 *   line = v_back_porch + v_sync_width + v_active + sched_line
+	 * where sched_line is 1-based inside VFP (default 1, i.e. the first
+	 * schedulable VFP line).  In mainline DRM terms:
+	 *   v_back_porch + v_sync_width + v_active
+	 *     = (vtotal - vsync_start) + vdisplay
+	 *     = ACTIVE_V_END (first line after active).
+	 * Adding 1 therefore matches downstream's default VFP line 1, i.e.
+	 * one line into VFP (the second 0-based line after active), matching
+	 * Qualcomm's default scheduling point.
+	 *
+	 * See downstream dsi_ctrl_hw_2_2.c:dsi_ctrl_hw_22_schedule_dma_cmd()
+	 * and dsi_ctrl.c:dsi_configure_command_scheduling().
+	 */
+	sched_line = (mode->vtotal - mode->vsync_start) + mode->vdisplay + 1;
+
+	/*
+	 * During a seamless switch msm_host->mode already holds the new
+	 * timing while hardware still runs the previously latched timing
+	 * until the next VSYNC.  Clamp to the latched vtotal so the command
+	 * is scheduled inside the current frame's VFP instead of waiting a
+	 * full frame, which would reintroduce the off-by-one-frame bug on
+	 * panels whose vertical timing changes with refresh rate.
+	 */
+	cur_vtotal = msm_host->latched_vtotal ?: mode->vtotal;
+	if (cur_vtotal)
+		sched_line = min_t(u32, sched_line, cur_vtotal - 1);
+
+	*line_no = sched_line;
+	return true;
+}
+
+static void dsi_schedule_dma_cmd(struct msm_dsi_host *msm_host, u32 line_no)
+{
+	dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL,
+		  DSI_DMA_SCHEDULE_CTRL_ENABLE |
+		  DSI_DMA_SCHEDULE_CTRL_LINE_NO(line_no));
+}
+
 static void dsi_wait4video_eng_busy(struct msm_dsi_host *msm_host)
 {
 	u32 data;
@@ -1452,6 +1513,7 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 	uint64_t dma_base;
+	struct msm_dsi_dma_schedule schedule = {};
 	bool triggered;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
@@ -1462,10 +1524,17 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 
 	reinit_completion(&msm_host->dma_comp);
 
-	dsi_wait4video_eng_busy(msm_host);
+	/*
+	 * Evaluate the VFP scheduling decision once and pass it down to
+	 * cmd_xfer_commit() so the wait and the register write cannot
+	 * disagree if VIDEO_MODE_ENGINE_BUSY changes between the two.
+	 */
+	schedule.enabled = dsi_use_dma_schedule(msm_host, &schedule.line);
+	if (!schedule.enabled)
+		dsi_wait4video_eng_busy(msm_host);
 
-	triggered = msm_dsi_manager_cmd_xfer_trigger(
-						msm_host->id, dma_base, len);
+	triggered = msm_dsi_manager_cmd_xfer_trigger(msm_host->id, dma_base,
+						     len, &schedule);
 	if (triggered) {
 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
 					msecs_to_jiffies(200));
@@ -2226,6 +2295,9 @@ void msm_dsi_host_xfer_restore(struct mipi_dsi_host *host,
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 
 	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_CMD_DMA_DONE, 0);
+	if (cfg_hnd->major == MSM_DSI_VER_MAJOR_6G &&
+	    cfg_hnd->minor >= MSM_DSI_6G_VER_MINOR_V2_2_1)
+		dsi_write(msm_host, REG_DSI_DMA_SCHEDULE_CTRL, 0);
 	dsi_write(msm_host, REG_DSI_CTRL, msm_host->dma_cmd_ctrl_restore);
 
 	if (!(msg->flags & MIPI_DSI_MSG_USE_LPM))
@@ -2384,10 +2456,13 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 }
 
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host, u32 dma_base,
-				  u32 len)
+				  u32 len,
+				  const struct msm_dsi_dma_schedule *schedule)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	if (schedule->enabled)
+		dsi_schedule_dma_cmd(msm_host, schedule->line);
 	dsi_write(msm_host, REG_DSI_DMA_BASE, dma_base);
 	dsi_write(msm_host, REG_DSI_DMA_LEN, len);
 	dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);
@@ -2555,6 +2630,7 @@ int msm_dsi_host_power_on(struct mipi_dsi_host *host,
 	dsi_ctrl_enable(msm_host, phy_shared_timings, phy);
 
 	msm_host->power_on = true;
+	msm_host->latched_vtotal = msm_host->mode ? msm_host->mode->vtotal : 0;
 	mutex_unlock(&msm_host->dev_mutex);
 
 	return 0;
@@ -2639,14 +2715,26 @@ int msm_dsi_host_seamless_mode_set(struct mipi_dsi_host *host,
 	/* Ensure timing DB is enabled before updating the shadow registers. */
 	wmb();
 	dsi_timing_setup(msm_host, mode, is_bonded_dsi);
-	/* The downstream timing helper flushes each host immediately. */
-	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
 	drm_mode_copy(msm_host->mode, mode);
 
 out_unlock:
 	mutex_unlock(&msm_host->dev_mutex);
 
 	return ret;
+}
+
+void msm_dsi_host_seamless_timing_flush(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+
+	/*
+	 * Latch the timing shadow registers programmed by
+	 * msm_dsi_host_seamless_mode_set() at the next VSYNC. This is
+	 * deferred until the seamless kickoff window so DSI and DPU timing
+	 * latch together. Host state was already validated when the timing
+	 * was programmed, so this write cannot fail.
+	 */
+	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
 }
 
 int msm_dsi_host_timing_db_update(struct mipi_dsi_host *host, bool enable)
@@ -2666,6 +2754,9 @@ int msm_dsi_host_timing_db_update(struct mipi_dsi_host *host, bool enable)
 	dsi_write(msm_host, REG_DSI_TIMING_DB_MODE, enable);
 	/* Complete the timing DB transition before returning to the panel path. */
 	wmb();
+	/* The new timing is latched once double-buffer mode is disabled. */
+	if (!enable && msm_host->mode)
+		msm_host->latched_vtotal = msm_host->mode->vtotal;
 
 out_unlock:
 	mutex_unlock(&msm_host->dev_mutex);

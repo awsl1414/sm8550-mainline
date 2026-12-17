@@ -6,6 +6,7 @@
 /dts-v1/;
 
 #include <dt-bindings/arm/qcom,ids.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/leds/common.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 #include "sm8550.dtsi"
@@ -64,6 +65,15 @@
 		serial1 = &uart14;
 	};
 
+	smp2p-sleepstate {
+		compatible = "qcom,smp2p-sleepstate";
+		interrupt-parent = <&smp2p_adsp_sleepstate_in>;
+		interrupts = <0 IRQ_TYPE_EDGE_BOTH>;
+		interrupt-names = "smp2p-sleepstate-in";
+		qcom,smem-states = <&smp2p_adsp_sleepstate_out 12>;
+		wakeup-source;
+	};
+
 	chosen {
 		/* Required for libcamera to allocate buffers when udmabuf is used. */
 		bootargs = "udmabuf.size_limit_mb=256";
@@ -104,6 +114,38 @@
 		regulator-enable-ramp-delay = <233>;
 		gpio = <&tlmm 31 GPIO_ACTIVE_HIGH>;
 		enable-active-high;
+	};
+
+	/*
+	 * GPIO-switched panel rails.  The bootloader leaves them enabled and
+	 * nothing turned them off over system sleep until they were modelled
+	 * here; the panel driver now owns them.
+	 */
+	display_panel_vci: display-panel-vci-regulator {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 127 GPIO_ACTIVE_HIGH>;
+		regulator-name = "regulator-display-panel-vci";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+	};
+
+	display_panel_vddd: display-panel-vddd-regulator {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 42 GPIO_ACTIVE_HIGH>;
+		regulator-name = "regulator-display-panel-vddd";
+		regulator-min-microvolt = <1500000>;
+		regulator-max-microvolt = <1500000>;
+	};
+
+	display_panel_vddi: display-panel-vddi-regulator {
+		compatible = "regulator-fixed";
+		enable-active-high;
+		gpio = <&tlmm 126 GPIO_ACTIVE_HIGH>;
+		regulator-name = "regulator-display-panel-vddi";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
 	};
 
 	gpio-keys {
@@ -147,6 +189,7 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		orientation-gpios = <&tlmm 11 GPIO_ACTIVE_HIGH>;
+		qcom,xiaomi-charge-control;
 
 		connector@0 {
 			compatible = "usb-c-connector";
@@ -293,7 +336,7 @@
 			};
 
 			codec {
-				sound-dai = <&wcd938x 1>, <&swr2 0>, <&lpass_txmacro 0>;
+				sound-dai = <&wcd938x 1>, <&swr2 1>, <&lpass_txmacro 0>;
 			};
 
 			platform {
@@ -436,9 +479,7 @@
 		qcom,micbias2-microvolt = <2750000>;
 		qcom,micbias3-microvolt = <2750000>;
 		qcom,micbias4-microvolt = <2750000>;
-		qcom,mbhc-buttons-vthreshold-microvolt = <75000 150000 237000 500000 500000 500000 500000 500000>;
-		qcom,mbhc-headset-vthreshold-microvolt = <1700000>;
-		qcom,mbhc-headphone-vthreshold-microvolt = <50000>;
+		qcom,mbhc-disable;
 		qcom,rx-device = <&wcd_rx>;
 		qcom,tx-device = <&wcd_tx>;
 
@@ -595,8 +636,6 @@
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
-			regulator-always-on;
-			regulator-boot-on;
 		};
 
 		/* Xiaomi change for FPC1552 */
@@ -1306,6 +1345,7 @@
 
 		interrupt-parent = <&tlmm>;
 		interrupts = <62 IRQ_TYPE_EDGE_RISING>;
+		wakeup-source;
 
 		reset-gpios = <&tlmm 58 GPIO_ACTIVE_LOW>;
 		sleep-gpios = <&tlmm 57 GPIO_ACTIVE_LOW>;
@@ -1384,6 +1424,9 @@
 		pinctrl-1 = <&sde_dsi_suspend>;
 
 		vddio-supply = <&vreg_s3g_0p7>;
+		vddi-supply = <&display_panel_vddi>;
+		vddd-supply = <&display_panel_vddd>;
+		vci-supply = <&display_panel_vci>;
 		avdd-supply = <&bl_vddpos_5p8>;
 		avee-supply = <&bl_vddneg_5p8>;
 
@@ -1824,11 +1867,15 @@
 	status = "okay";
 
 	touchscreen@0 {
-		compatible = "novatek,NVT-ts-spi";
+		compatible = "novatek,nt36532e-ts";
 		reg = <0>;
 
 		spi-max-frequency = <19200000>;
 		novatek,irq-gpio = <&tlmm 25 0x2001>;
+
+		/* shared with the nanosic keyboard MCU */
+		vdd-supply = <&vreg_l13b_3p3>;
+		vddio-supply = <&vreg_l12b_1p8>;
 
 		panel = <&display_panel>;
 
@@ -1856,6 +1903,10 @@
 		reg = <0 3>;
 		qcom,tx-port-mapping = <2 2 3 4>;
 	};
+};
+
+&lpass_vamacro {
+	qcom,dmic-sample-rate = <4800000>;
 };
 
 &tlmm {
@@ -2111,6 +2162,41 @@
 	remote-endpoint = <&redriver_ss_in>;
 };
 
+&aoss_qmp {
+	qcom,release-apss-qos-holds;
+};
+
 &xo_board {
 	clock-frequency = <76800000>;
+};
+
+/*
+ * The vendor firmware publishes the SMP2P sleep-state entries used by the
+ * DSPs to learn that the application processor is entering system sleep.
+ * Mainline does not describe them, so the ADSP keeps signalling the AP as
+ * if it were awake.
+ */
+&smp2p_adsp {
+	smp2p_adsp_sleepstate_out: sleepstate-out {
+		qcom,entry-name = "sleepstate";
+		#qcom,smem-state-cells = <1>;
+	};
+
+	smp2p_adsp_sleepstate_in: sleepstate-in {
+		#interrupt-cells = <2>;
+		interrupt-controller;
+		qcom,entry-name = "sleepstate_see";
+	};
+};
+
+/*
+ * Arm the ADSP GLINK IPC interrupt as a system wakeup source while suspended,
+ * so that charger/connector notifications the ADSP sends during s2idle are
+ * taken as a wakeup in the hard IRQ (the RX callback runs too late to abort
+ * suspend-to-idle).  See qcom_glink_smem.c.
+ */
+&remoteproc_adsp {
+	glink-edge {
+		qcom,wakeup-source;
+	};
 };

@@ -6,6 +6,10 @@
  * HAL talks to the fpcsheng QSEE application and uses this device only for
  * power, reset and IRQ state.  Keep those sysfs names and transitions here
  * because the HAL opens them by name.
+ *
+ * Wakeup is armed only when userspace has enabled the HAL wakeup_enable ABI
+ * and the standard /sys/.../power/wakeup control (device_may_wakeup()) is
+ * enabled as well.
  */
 
 #include <linux/delay.h>
@@ -18,6 +22,7 @@
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sysfs.h>
 
@@ -43,6 +48,7 @@ struct fpc1553 {
 };
 
 static irqreturn_t fpc1553_irq_handler(int irq, void *data);
+static void fpc1553_sync_irq_wake(struct fpc1553 *fpc);
 
 static int fpc1553_select_reset(struct fpc1553 *fpc, bool high)
 {
@@ -119,6 +125,7 @@ static int fpc1553_request_irq(struct fpc1553 *fpc)
 	fpc->irq_requested = true;
 	fpc->irq_enabled = true;
 	dev_info(dev, "fpc requested irq %d\n", fpc->irq);
+	fpc1553_sync_irq_wake(fpc);
 	return 0;
 
 err_gpio:
@@ -132,16 +139,20 @@ err_gpio:
 static void fpc1553_release_irq(struct fpc1553 *fpc)
 {
 	if (fpc->irq_requested) {
-		if (fpc->irq_enabled) {
-			disable_irq(fpc->irq);
-			fpc->irq_enabled = false;
-		}
-		if (fpc->irq_wake) {
-			irq_set_irq_wake(fpc->irq, 0);
-			fpc->irq_wake = false;
-		}
-		free_irq(fpc->irq, fpc);
+		bool was_enabled = fpc->irq_enabled;
+
+		fpc->irq_enabled = false;
 		fpc->irq_requested = false;
+		/*
+		 * Disarm through the single sync helper, and before disabling the
+		 * IRQ so a failed irq_set_irq_wake(0) does not fall into the
+		 * forced-enable path.  If it fails, irq_wake stays true so a later
+		 * transition retries instead of silently leaving wake armed.
+		 */
+		fpc1553_sync_irq_wake(fpc);
+		if (was_enabled)
+			disable_irq(fpc->irq);
+		free_irq(fpc->irq, fpc);
 	}
 
 	if (fpc->irq_gpiod) {
@@ -149,6 +160,7 @@ static void fpc1553_release_irq(struct fpc1553 *fpc)
 		fpc->irq_gpiod = NULL;
 	}
 	fpc->irq_enabled = false;
+	fpc->prepared = false;
 }
 
 static int fpc1553_set_power(struct fpc1553 *fpc, bool enable)
@@ -179,6 +191,42 @@ static int fpc1553_set_power(struct fpc1553 *fpc, bool enable)
 	return 0;
 }
 
+static bool fpc1553_powered(struct fpc1553 *fpc)
+{
+	/*
+	 * In 1V8 mode fpc1553_set_power() is a no-op because this driver does
+	 * not control the rail, so regulator_enabled carries no power state.
+	 */
+	return !fpc->regulator_mode || fpc->regulator_enabled;
+}
+
+static void fpc1553_sync_irq_wake(struct fpc1553 *fpc)
+{
+	bool want_wake = fpc->irq_requested && fpc->prepared &&
+			 fpc->irq_enabled && fpc->wakeup_enabled &&
+			 device_may_wakeup(fpc->dev) &&
+			 fpc1553_powered(fpc);
+	int ret;
+
+	if (want_wake == fpc->irq_wake)
+		return;
+
+	ret = irq_set_irq_wake(fpc->irq, want_wake ? 1 : 0);
+	if (ret) {
+		if (want_wake)
+			dev_warn(fpc->dev,
+				 "failed to enable IRQ wake: %d (fingerprint wakeup disabled)\n",
+				 ret);
+		else
+			dev_warn(fpc->dev,
+				 "failed to disable IRQ wake: %d (IRQ may still abort suspend)\n",
+				 ret);
+		return;
+	}
+
+	fpc->irq_wake = want_wake;
+}
+
 static int fpc1553_prepare(struct fpc1553 *fpc, bool enable)
 {
 	int ret = 0;
@@ -191,15 +239,15 @@ static int fpc1553_prepare(struct fpc1553 *fpc, bool enable)
 		ret = fpc1553_request_irq(fpc);
 		if (ret)
 			goto out;
-		if (fpc->irq_requested && !fpc->irq_wake) {
-			ret = irq_set_irq_wake(fpc->irq, 1);
-			if (ret) {
-				dev_warn(fpc->dev, "failed to enable IRQ wake: %d\n",
-					 ret);
-				ret = 0;
-			} else {
-				fpc->irq_wake = true;
-			}
+
+		/*
+		 * The HAL never writes irq_enable, so a previous prepare(false)
+		 * left the IRQ disabled.  Re-enable it before arming wakeup, or
+		 * fpc1553_sync_irq_wake() would keep wake permanently disarmed.
+		 */
+		if (fpc->irq_requested && !fpc->irq_enabled) {
+			enable_irq(fpc->irq);
+			fpc->irq_enabled = true;
 		}
 
 		ret = fpc1553_select_reset(fpc, false);
@@ -212,21 +260,29 @@ static int fpc1553_prepare(struct fpc1553 *fpc, bool enable)
 		ret = fpc1553_select_reset(fpc, true);
 		if (!ret)
 			ret = fpc1553_hw_reset(fpc);
-		if (!ret)
+		if (!ret) {
 			fpc->prepared = true;
-		else
+			fpc1553_sync_irq_wake(fpc);
+		} else {
 			goto err_resources;
+		}
 	} else {
 		if (!fpc->prepared)
 			goto out;
+		fpc->prepared = false;
+		/*
+		 * Disarm wake before disabling the IRQ.  If irq_set_irq_wake(0)
+		 * fails, keeping the IRQ enabled avoids the
+		 * IRQCHIP_ENABLE_WAKEUP_ON_SUSPEND forced-enable leak path.
+		 */
+		fpc1553_sync_irq_wake(fpc);
 		if (fpc->irq_requested && fpc->irq_enabled) {
-			disable_irq(fpc->irq);
 			fpc->irq_enabled = false;
+			disable_irq(fpc->irq);
 		}
 		ret = fpc1553_select_reset(fpc, false);
 		if (!ret)
 			ret = fpc1553_set_power(fpc, false);
-		fpc->prepared = false;
 	}
 	goto out;
 
@@ -274,11 +330,14 @@ static ssize_t irq_enable_store(struct device *dev,
 
 	mutex_lock(&fpc->lock);
 	if (buf[0] == '0' && fpc->irq_requested && fpc->irq_enabled) {
-		disable_irq(fpc->irq);
 		fpc->irq_enabled = false;
+		/* Disarm before disable, see fpc1553_prepare(false). */
+		fpc1553_sync_irq_wake(fpc);
+		disable_irq(fpc->irq);
 	} else if (buf[0] == '1' && fpc->irq_requested && !fpc->irq_enabled) {
 		enable_irq(fpc->irq);
 		fpc->irq_enabled = true;
+		fpc1553_sync_irq_wake(fpc);
 	}
 	mutex_unlock(&fpc->lock);
 	return count;
@@ -292,6 +351,7 @@ static ssize_t wakeup_enable_store(struct device *dev,
 
 	mutex_lock(&fpc->lock);
 	fpc->wakeup_enabled = sysfs_streq(buf, "enable");
+	fpc1553_sync_irq_wake(fpc);
 	mutex_unlock(&fpc->lock);
 	return count;
 }
@@ -342,6 +402,7 @@ static ssize_t power_cfg_store(struct device *dev,
 		mutex_unlock(&fpc->lock);
 		return -EINVAL;
 	}
+	fpc1553_sync_irq_wake(fpc);
 	mutex_unlock(&fpc->lock);
 	dev_info(dev, "fpc set power_cfg: %d, rc: 0\n", fpc->regulator_mode);
 	return count;
@@ -387,8 +448,10 @@ static ssize_t power_ctrl_store(struct device *dev,
 			ret = fpc1553_hw_reset(fpc);
 		}
 	} else {
-		ret = -EINVAL;
+		mutex_unlock(&fpc->lock);
+		return -EINVAL;
 	}
+	fpc1553_sync_irq_wake(fpc);
 	mutex_unlock(&fpc->lock);
 	return ret ? ret : count;
 }
@@ -412,6 +475,7 @@ static ssize_t hw_reset_store(struct device *dev,
 		usleep_range(100000, 200000);
 	if (!ret)
 		ret = fpc1553_hw_reset(fpc);
+	fpc1553_sync_irq_wake(fpc);
 	mutex_unlock(&fpc->lock);
 	return ret ? ret : count;
 }
@@ -509,6 +573,7 @@ static ssize_t regulator_enable_store(struct device *dev,
 		return -EINVAL;
 	mutex_lock(&fpc->lock);
 	ret = fpc1553_set_power(fpc, action == 'e');
+	fpc1553_sync_irq_wake(fpc);
 	mutex_unlock(&fpc->lock);
 	return ret ? ret : count;
 }
@@ -614,6 +679,37 @@ static void fpc1553_remove(struct platform_device *pdev)
 	device_init_wakeup(&pdev->dev, false);
 }
 
+/*
+ * Re-evaluate wake arming on suspend/resume so later changes to
+ * /sys/.../power/wakeup or wakeup_enable are honored.  The driver keeps
+ * manual irq_set_irq_wake() management because the IRQ is lazily
+ * requested in fpc1553_prepare() and gated by the Android HAL
+ * wakeup_enable ABI; dev_pm_set_wake_irq() would need to be set and
+ * cleared on every state transition.
+ */
+static int fpc1553_suspend(struct device *dev)
+{
+	struct fpc1553 *fpc = dev_get_drvdata(dev);
+
+	mutex_lock(&fpc->lock);
+	fpc1553_sync_irq_wake(fpc);
+	mutex_unlock(&fpc->lock);
+	return 0;
+}
+
+static int fpc1553_resume(struct device *dev)
+{
+	struct fpc1553 *fpc = dev_get_drvdata(dev);
+
+	mutex_lock(&fpc->lock);
+	fpc1553_sync_irq_wake(fpc);
+	mutex_unlock(&fpc->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(fpc1553_pm_ops, fpc1553_suspend,
+				fpc1553_resume);
+
 static const struct of_device_id fpc1553_of_match[] = {
 	{ .compatible = "fpc,fpc1020" },
 	{ }
@@ -626,6 +722,7 @@ static struct platform_driver fpc1553_driver = {
 	.driver = {
 		.name = "fpc1553",
 		.of_match_table = fpc1553_of_match,
+		.pm = pm_sleep_ptr(&fpc1553_pm_ops),
 	},
 };
 module_platform_driver(fpc1553_driver);

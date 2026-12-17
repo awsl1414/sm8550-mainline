@@ -24,6 +24,7 @@
 #include <linux/seq_file.h>
 #include <linux/poll.h>
 #include <linux/power_supply.h>
+#include <linux/regulator/consumer.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of_irq.h>
 #include <linux/unaligned.h>
@@ -37,6 +38,7 @@
 
 static int32_t nvt_ts_suspend(struct device *dev);
 static int32_t nvt_ts_resume(struct device *dev);
+static int nvt_ts_rails_set(struct nvt_ts_data *ts, bool enable);
 static void nvt_irq_enable(bool enable);
 struct nvt_ts_data *ts;
 
@@ -175,7 +177,7 @@ static ssize_t nvt_thp_raw_write(struct file *file, const char __user *buf,
 	WRITE_ONCE(ts->thp_capture_enabled, enable);
 	mutex_unlock(&ts->thp_lock);
 	wake_up_interruptible(&ts->thp_stream_wait);
-	NVT_ERR("THP passive capture %s, event buffer 0x%06X\n",
+	NVT_LOG("THP passive capture %s, event buffer 0x%06X\n",
 		enable ? "enabled" : "disabled", ts->mmap->EVENT_BUF_ADDR);
 
 	return count;
@@ -262,7 +264,7 @@ static ssize_t nvt_thp_stylus_write(struct file *file,
 	if (ret)
 		return ret;
 
-	NVT_ERR("THP stylus scanning mode %u\n", mode);
+	NVT_LOG("THP stylus scanning mode %u\n", mode);
 	return count;
 }
 
@@ -1584,6 +1586,32 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->client = client;
 	spi_set_drvdata(client, ts);
 
+	/*
+	 * VDD/VDDIO are shared with the nanosic keyboard MCU and are left on by
+	 * the bootloader.  Hold them for the lifetime of the driver so they can
+	 * be released across system sleep.
+	 */
+	ts->vdd = devm_regulator_get_optional(&client->dev, "vdd");
+	if (IS_ERR(ts->vdd)) {
+		ret = PTR_ERR(ts->vdd);
+		if (ret != -ENODEV) {
+			NVT_ERR("failed to get vdd regulator: %d\n", ret);
+			ts->vdd = NULL;
+			goto err_ckeck_full_duplex;
+		}
+		ts->vdd = NULL;
+	}
+	ts->vddio = devm_regulator_get_optional(&client->dev, "vddio");
+	if (IS_ERR(ts->vddio)) {
+		ret = PTR_ERR(ts->vddio);
+		if (ret != -ENODEV) {
+			NVT_ERR("failed to get vddio regulator: %d\n", ret);
+			ts->vddio = NULL;
+			goto err_ckeck_full_duplex;
+		}
+		ts->vddio = NULL;
+	}
+
 	//---prepare for spi parameter---
 	if (ts->client->controller->flags & SPI_CONTROLLER_HALF_DUPLEX) {
 		NVT_ERR("Full duplex not supported by master\n");
@@ -1637,7 +1665,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	while (!ts->panel_on) {
 		if(retry_count > 5) {
 			ret = -EPROBE_DEFER;
-			NVT_ERR("panel wait failed, ret=%d\n", ret);
+			NVT_LOG("panel wait failed, ret=%d\n", ret);
 			goto err_panelwait_failed;
 		}
 		NVT_LOG("panel is off, retry=%d\n", retry_count);
@@ -1739,6 +1767,14 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 		goto err_create_thp_proc;
 	}
 
+	/*
+	 * Hold the rails now that probe cannot defer anymore, so the release in
+	 * nvt_ts_suspend() is balanced.
+	 */
+	ret = nvt_ts_rails_set(ts, true);
+	if (ret)
+		goto err_create_thp_proc;
+
 	bTouchIsAwake = 1;
 	NVT_LOG("end\n");
 
@@ -1816,6 +1852,7 @@ static void nvt_ts_remove(struct spi_device *client)
 	NVT_LOG("Removing driver...\n");
 
 	bTouchIsAwake = 0;
+	nvt_ts_rails_set(ts, false);
 	WRITE_ONCE(ts->thp_capture_enabled, false);
 	wake_up_interruptible(&ts->thp_stream_wait);
 	proc_remove(ts->thp_status_proc);
@@ -1879,6 +1916,7 @@ static void nvt_ts_shutdown(struct spi_device *client)
 	NVT_LOG("Shutdown driver...\n");
 
 	nvt_irq_enable(false);
+	nvt_ts_rails_set(ts, false);
 	if (ts->power_supply_registered) {
 		power_supply_unreg_notifier(&ts->power_supply_notifier);
 		ts->power_supply_registered = false;
@@ -1895,6 +1933,51 @@ static void nvt_ts_shutdown(struct spi_device *client)
 		nvt_fwu_wq = NULL;
 	}
 #endif
+}
+
+/*
+ * Keep the shared VDD/VDDIO rails balanced.  The rails are held while the
+ * device probes/resumes and released in nvt_ts_suspend(), which is also called
+ * from the panel follower's unpreparing callback.
+ */
+static int nvt_ts_rails_set(struct nvt_ts_data *ts, bool enable)
+{
+	int ret;
+
+	if (enable) {
+		if (ts->rails_enabled)
+			return 0;
+		if (ts->vddio) {
+			ret = regulator_enable(ts->vddio);
+			if (ret) {
+				NVT_ERR("failed to enable vddio: %d\n", ret);
+				return ret;
+			}
+		}
+		if (ts->vdd) {
+			ret = regulator_enable(ts->vdd);
+			if (ret) {
+				NVT_ERR("failed to enable vdd: %d\n", ret);
+				if (ts->vddio)
+					regulator_disable(ts->vddio);
+				return ret;
+			}
+		}
+		usleep_range(10000, 11000);
+		ts->rails_enabled = true;
+		return 0;
+	}
+
+	if (!ts->rails_enabled)
+		return 0;
+
+	if (ts->vdd)
+		regulator_disable(ts->vdd);
+	if (ts->vddio)
+		regulator_disable(ts->vddio);
+	ts->rails_enabled = false;
+
+	return 0;
 }
 
 /*******************************************************
@@ -1931,6 +2014,13 @@ static int32_t nvt_ts_suspend(struct device *dev)
 	else
 		NVT_ERR("IC state may error,caused by suspend/resume flow, please CHECK!!");
 
+	/*
+	 * Release the shared rails; if the keyboard MCU has released them too,
+	 * this cuts VDD/VDDIO for system sleep.  The controller is fully
+	 * re-initialised in nvt_ts_resume().
+	 */
+	nvt_ts_rails_set(ts, false);
+
 	NVT_LOG("end\n");
 	pm_relax(dev);
 
@@ -1950,6 +2040,10 @@ static int32_t nvt_ts_resume(struct device *dev)
 		NVT_LOG("Touch is already resume\n");
 		return 0;
 	}
+
+	/* Rails were cut in suspend, so bring them back before anything else. */
+	if (nvt_ts_rails_set(ts, true))
+		return -EIO;
 
 	if (ts->fw_name == NULL) {
 		NVT_ERR("fw has not been loaded and cannot be resume!\n");
@@ -2035,6 +2129,7 @@ static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs = {
 #endif
 
 static const struct spi_device_id nvt_ts_id[] = {
+	{ "nt36532e-ts", 0 },
 	{ NVT_SPI_NAME, 0 },
 	{ }
 };
@@ -2042,6 +2137,7 @@ MODULE_DEVICE_TABLE(spi, nvt_ts_id);
 
 #ifdef CONFIG_OF
 static struct of_device_id nvt_match_table[] = {
+	{ .compatible = "novatek,nt36532e-ts",},
 	{ .compatible = "novatek,NVT-ts-spi",},
 	{ },
 };

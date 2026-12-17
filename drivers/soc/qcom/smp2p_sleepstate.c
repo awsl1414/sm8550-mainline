@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Qualcomm SMP2P sleep-state notifier
+ *
+ * Copyright (c) 2026 adonix42 <elizabethcook7468@gmail.com>
+ *
+ * The remote processors (ADSP/CDSP) need to know when the application
+ * processor is about to enter system sleep.  The vendor firmware publishes
+ * the "sleepstate" / "sleepstate_see" SMP2P entry pair, with bit 12 of the
+ * outbound entry indicating that the application processor is awake.
+ */
+#include <linux/interrupt.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/pm_wakeup.h>
+#include <linux/property.h>
+#include <linux/soc/qcom/smem_state.h>
+#include <linux/suspend.h>
+
+struct smp2p_sleepstate {
+	struct device *dev;
+	struct qcom_smem_state *state;
+	u32 awake_bit;
+	struct notifier_block pm_nb;
+};
+
+static void smp2p_sleepstate_set_awake(struct smp2p_sleepstate *ss, bool awake)
+{
+	u32 value = awake ? ss->awake_bit : 0;
+	int ret;
+
+	ret = qcom_smem_state_update_bits(ss->state, ss->awake_bit, value);
+	if (ret)
+		dev_warn_ratelimited(ss->dev,
+				     "failed to update sleepstate bit: %d\n", ret);
+}
+
+static int smp2p_sleepstate_pm_notifier(struct notifier_block *nb,
+					unsigned long event, void *unused)
+{
+	struct smp2p_sleepstate *ss = container_of(nb, struct smp2p_sleepstate, pm_nb);
+
+	switch (event) {
+	case PM_SUSPEND_PREPARE:
+		smp2p_sleepstate_set_awake(ss, false);
+		break;
+	case PM_POST_SUSPEND:
+		smp2p_sleepstate_set_awake(ss, true);
+		break;
+	}
+
+	return NOTIFY_DONE;
+}
+
+static irqreturn_t smp2p_sleepstate_handler(int irq, void *data)
+{
+	struct smp2p_sleepstate *ss = data;
+
+	pm_wakeup_event(ss->dev, 200);
+
+	return IRQ_HANDLED;
+}
+
+static void smp2p_sleepstate_release_notifier(void *data)
+{
+	struct smp2p_sleepstate *ss = data;
+
+	unregister_pm_notifier(&ss->pm_nb);
+}
+
+static int smp2p_sleepstate_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct smp2p_sleepstate *ss;
+	unsigned int bit;
+	int irq, ret;
+
+	ss = devm_kzalloc(dev, sizeof(*ss), GFP_KERNEL);
+	if (!ss)
+		return -ENOMEM;
+
+	ss->dev = dev;
+
+	ss->state = devm_qcom_smem_state_get(dev, NULL, &bit);
+	if (IS_ERR(ss->state))
+		return dev_err_probe(dev, PTR_ERR(ss->state),
+				     "failed to acquire sleepstate entry\n");
+	if (bit >= 32)
+		return dev_err_probe(dev, -EINVAL,
+				     "invalid sleepstate bit index %u\n", bit);
+	ss->awake_bit = BIT(bit);
+
+	smp2p_sleepstate_set_awake(ss, true);
+
+	irq = platform_get_irq_byname(pdev, "smp2p-sleepstate-in");
+	if (irq < 0)
+		return dev_err_probe(dev, irq, "failed to get the sleepstate IRQ\n");
+
+	/* The wakeup source must exist before the IRQ can invoke its handler. */
+	if (device_property_read_bool(dev, "wakeup-source")) {
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			return ret;
+	}
+
+	/*
+	 * The entry IRQ is a nested (threaded) interrupt of the parent smp2p
+	 * domain, so it is delivered from the parent handler and is not
+	 * suspended by the IRQ core.  It cannot be armed as a wakeup IRQ of
+	 * its own: the parent SMP2P controller owns the wakeup configuration.
+	 */
+	ret = devm_request_threaded_irq(dev, irq, NULL, smp2p_sleepstate_handler,
+					IRQF_ONESHOT, "smp2p_sleepstate", ss);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to request the sleepstate IRQ\n");
+
+	ss->pm_nb.notifier_call = smp2p_sleepstate_pm_notifier;
+	ss->pm_nb.priority = INT_MAX;
+	ret = register_pm_notifier(&ss->pm_nb);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register the PM notifier\n");
+
+	return devm_add_action_or_reset(dev, smp2p_sleepstate_release_notifier, ss);
+}
+
+static const struct of_device_id smp2p_sleepstate_of_match[] = {
+	{ .compatible = "qcom,smp2p-sleepstate" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, smp2p_sleepstate_of_match);
+
+static struct platform_driver smp2p_sleepstate_driver = {
+	.probe = smp2p_sleepstate_probe,
+	.driver = {
+		.name = "smp2p_sleepstate",
+		.of_match_table = smp2p_sleepstate_of_match,
+	},
+};
+module_platform_driver(smp2p_sleepstate_driver);
+
+MODULE_DESCRIPTION("Qualcomm SMP2P sleep-state notifier");
+MODULE_LICENSE("GPL");

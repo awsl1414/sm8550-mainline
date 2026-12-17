@@ -56,9 +56,6 @@ bool dpu_encoder_seamless_mode_valid(struct drm_encoder *encoder,
 int dpu_encoder_prepare_seamless_mode(struct drm_encoder *encoder,
 				      struct drm_crtc_state *crtc_state,
 				      const struct drm_display_mode *old_mode);
-void dpu_encoder_seamless_pre_kickoff(struct drm_encoder *encoder,
-				      const struct drm_display_mode *old_mode,
-				      const struct drm_display_mode *new_mode);
 void dpu_encoder_seamless_post_kickoff(struct drm_encoder *encoder,
 				       const struct drm_display_mode *old_mode,
 				       const struct drm_display_mode *new_mode);

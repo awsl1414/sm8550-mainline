@@ -1444,6 +1444,8 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 	struct msm_display_topology topology;
 	int ret;
 
+	cstate = to_dpu_crtc_state(crtc_state);
+
 	/*
 	 * Release and Allocate resources on every modeset
 	 */
@@ -1453,6 +1455,16 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 
 	dpu_rm_release(global_state, crtc);
 
+	/*
+	 * crtc_state is duplicated from the previous state, so mixers[] may
+	 * still hold hw_lm/lm_ctl/hw_dspp pointers from the old topology.
+	 * Clear them before repopulating: a new topology with fewer DSPPs than
+	 * LMs, or a disabled CRTC, would otherwise leave stale hw_dspp pointers
+	 * that _dpu_crtc_setup_cp_blocks() would program and flush.
+	 */
+	memset(cstate->mixers, 0, sizeof(cstate->mixers));
+	cstate->num_mixers = 0;
+
 	if (!crtc_state->enable)
 		return 0;
 
@@ -1461,8 +1473,6 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 			     crtc_state->crtc, &topology);
 	if (ret)
 		return ret;
-
-	cstate = to_dpu_crtc_state(crtc_state);
 
 	num_ctl = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 						crtc_state->crtc,
@@ -1536,9 +1546,26 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 
 	bool needs_dirtyfb = dpu_crtc_needs_dirtyfb(crtc_state);
 
-	/* don't reallocate resources if only ACTIVE has beeen changed */
-	if (crtc_state->mode_changed || crtc_state->connectors_changed ||
-	    crtc_state->color_mgmt_changed) {
+	/*
+	 * _dpu_crtc_get_gc_lut() reads DPU_GAMMA_LUT_SIZE entries from the
+	 * gamma_lut blob; reject malformed blobs instead of reading past the
+	 * end of the property data.
+	 */
+	if (crtc_state->gamma_lut &&
+	    crtc_state->gamma_lut->length !=
+			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut)) {
+		dev_err(crtc->dev->dev,
+			"invalid gamma_lut length %zu, expected %zu\n",
+			crtc_state->gamma_lut->length,
+			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
+		return -EINVAL;
+	}
+
+	/*
+	 * Don't reallocate resources if only ACTIVE or in-place color
+	 * management properties changed without a modeset.
+	 */
+	if (crtc_state->mode_changed || crtc_state->connectors_changed) {
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;

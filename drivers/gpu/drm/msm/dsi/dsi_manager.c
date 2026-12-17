@@ -530,6 +530,21 @@ void msm_dsi_manager_seamless_begin(struct msm_dsi *msm_dsi)
 		panel->funcs->seamless_mode_begin(panel);
 }
 
+void msm_dsi_manager_seamless_timing_flush(struct msm_dsi *msm_dsi)
+{
+	struct msm_dsi *other_dsi;
+
+	if (!msm_dsi || !msm_dsi->host || !IS_BONDED_DSI() ||
+	    !IS_MASTER_DSI_LINK(msm_dsi->id))
+		return;
+
+	msm_dsi_host_seamless_timing_flush(msm_dsi->host);
+
+	other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	if (other_dsi && other_dsi->host)
+		msm_dsi_host_seamless_timing_flush(other_dsi->host);
+}
+
 void msm_dsi_manager_seamless_pre_kickoff(struct msm_dsi *msm_dsi,
 					  const struct drm_display_mode *old_mode,
 					  const struct drm_display_mode *new_mode)
@@ -664,7 +679,8 @@ restore_host0:
 	return ret;
 }
 
-bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
+bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len,
+				      const struct msm_dsi_dma_schedule *schedule)
 {
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
@@ -674,9 +690,9 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
 		return false;
 
 	if (IS_SYNC_NEEDED() && msm_dsi1)
-		msm_dsi_host_cmd_xfer_commit(msm_dsi1->host, dma_base, len);
+		msm_dsi_host_cmd_xfer_commit(msm_dsi1->host, dma_base, len, schedule);
 
-	msm_dsi_host_cmd_xfer_commit(host, dma_base, len);
+	msm_dsi_host_cmd_xfer_commit(host, dma_base, len, schedule);
 
 	return true;
 }

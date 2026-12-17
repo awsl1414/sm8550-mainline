@@ -2692,6 +2692,26 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		goto err;
 	}
 
+	/* returning NULL can be an option if in stereo mode */
+	cs35l43->reset_gpio = devm_gpiod_get_optional(cs35l43->dev, "reset",
+							GPIOD_OUT_LOW);
+	if (IS_ERR(cs35l43->reset_gpio)) {
+		ret = PTR_ERR(cs35l43->reset_gpio);
+		cs35l43->reset_gpio = NULL;
+		if (ret == -EPROBE_DEFER) {
+			/* The GPIO controller may probe after us. */
+			return ret;
+		}
+		if (ret == -EBUSY) {
+			dev_info(cs35l43->dev,
+				 "Reset line busy, assuming shared reset\n");
+		} else {
+			dev_err(cs35l43->dev,
+				"Failed to get reset GPIO: %d\n", ret);
+			return ret;
+		}
+	}
+
 	ret = regulator_bulk_enable(cs35l43->num_supplies, cs35l43->supplies);
 	if (ret != 0) {
 		dev_err(cs35l43->dev,
@@ -2699,21 +2719,6 @@ int cs35l43_probe(struct cs35l43_private *cs35l43,
 		return ret;
 	}
 
-	/* returning NULL can be an option if in stereo mode */
-	cs35l43->reset_gpio = devm_gpiod_get_optional(cs35l43->dev, "reset",
-							GPIOD_OUT_LOW);
-	if (IS_ERR(cs35l43->reset_gpio)) {
-		ret = PTR_ERR(cs35l43->reset_gpio);
-		cs35l43->reset_gpio = NULL;
-		if (ret == -EBUSY) {
-			dev_info(cs35l43->dev,
-				 "Reset line busy, assuming shared reset\n");
-		} else {
-			dev_err(cs35l43->dev,
-				"Failed to get reset GPIO: %d\n", ret);
-			goto err;
-		}
-	}
 	if (cs35l43->reset_gpio) {
 		/* satisfy minimum reset pulse width spec */
 		usleep_range(2000, 2100);
