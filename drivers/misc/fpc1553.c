@@ -240,6 +240,16 @@ static int fpc1553_prepare(struct fpc1553 *fpc, bool enable)
 		if (ret)
 			goto out;
 
+		/*
+		 * The HAL never writes irq_enable, so a previous prepare(false)
+		 * left the IRQ disabled.  Re-enable it before arming wakeup, or
+		 * fpc1553_sync_irq_wake() would keep wake permanently disarmed.
+		 */
+		if (fpc->irq_requested && !fpc->irq_enabled) {
+			enable_irq(fpc->irq);
+			fpc->irq_enabled = true;
+		}
+
 		ret = fpc1553_select_reset(fpc, false);
 		if (ret)
 			goto err_resources;
