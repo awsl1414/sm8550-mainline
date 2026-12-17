@@ -19,6 +19,50 @@
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
 
+#define A6XX_FAULT_COREDUMP_WAIT_MS	2000
+
+/*
+ * Clear the warm-boot marker so the next resume after a hang performs a clean
+ * cold boot instead of skipping firmware load.  A7xx and A8xx share
+ * TCM_RET_CNTL (A8xx does not set it in fw_start(), but clear it defensively
+ * in case firmware/preboot left it set); legacy A6xx uses GENERAL_7.
+ */
+void a6xx_gmu_clear_warm_boot_marker(struct a6xx_gmu *gmu)
+{
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+	struct adreno_gpu *adreno_gpu = &a6xx_gpu->base;
+
+	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu))
+		a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
+	else if (gmu->legacy)
+		gmu_write(gmu, REG_A6XX_GMU_GENERAL_7, 0);
+}
+
+/*
+ * A GMU/HFI poll may time out because the GMU is temporarily wedged from
+ * pending faults from the GPU and a devcoredump is being taken.  Wait until
+ * the MMU is resumed so the caller can poll again, with a bounded wait so a
+ * lost completion cannot hang it forever.
+ *
+ * Return: true if the caller should poll again (the completion was seen or
+ * already done), false if it should stop; @timed_out is set when the bounded
+ * wait expired.
+ */
+bool a6xx_gmu_wait_for_fault_coredump(struct a6xx_gmu *gmu, bool *timed_out)
+{
+	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
+
+	if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+		return false;
+
+	if (wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
+					msecs_to_jiffies(A6XX_FAULT_COREDUMP_WAIT_MS)))
+		return true;
+
+	*timed_out = true;
+	return false;
+}
+
 static void a6xx_gmu_fault(struct a6xx_gmu *gmu)
 {
 	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
@@ -440,32 +484,21 @@ int a6xx_gmu_set_oob(struct a6xx_gmu *gmu, enum a6xx_gmu_oob_state state)
 		if (!ret)
 			break;
 
-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+		if (!a6xx_gmu_wait_for_fault_coredump(gmu, &coredump_timeout))
 			break;
-
-		/* We may timeout because the GMU is temporarily wedged from
-		 * pending faults from the GPU and we are taking a devcoredump.
-		 * Wait until the MMU is resumed and try again.  Keep a bounded
-		 * safety net so a lost completion cannot hang the caller forever.
-		 */
-		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
-						 msecs_to_jiffies(2000))) {
-			coredump_timeout = true;
-			break;
-		}
 	} while (true);
 
 	if (ret) {
 		if (coredump_timeout)
-			DRM_DEV_ERROR(gmu->dev,
-				      "Timeout waiting for fault coredump completion while setting GMU OOB %s: 0x%x\n",
-				      a6xx_gmu_oob_bits[state].name,
-				      gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+			dev_err(gmu->dev,
+				"Timeout waiting for fault coredump completion while setting GMU OOB %s: 0x%x\n",
+				a6xx_gmu_oob_bits[state].name,
+				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
 		else
-			DRM_DEV_ERROR(gmu->dev,
-				      "Timeout waiting for GMU OOB set %s: 0x%x\n",
-				      a6xx_gmu_oob_bits[state].name,
-				      gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
+			dev_err(gmu->dev,
+				"Timeout waiting for GMU OOB set %s: 0x%x\n",
+				a6xx_gmu_oob_bits[state].name,
+				gmu_read(gmu, REG_A6XX_GMU_GMU2HOST_INTR_INFO));
 	}
 
 	/* Clear the acknowledge interrupt */
@@ -1182,17 +1215,7 @@ static void a6xx_gmu_force_off(struct a6xx_gmu *gmu)
 	/* Halt the gmu cm3 core */
 	gmu_write(gmu, REG_A6XX_GMU_CM3_SYSRESET, 1);
 
-	/*
-	 * Clear the warm-boot marker so the next resume after a hang performs
-	 * a clean cold boot instead of skipping firmware load.  A7xx and A8xx
-	 * share TCM_RET_CNTL (A8xx does not set it in fw_start(), but clear it
-	 * defensively in case firmware/preboot left it set); legacy A6xx uses
-	 * GENERAL_7.
-	 */
-	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu))
-		a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
-	else if (gmu->legacy)
-		gmu_write(gmu, REG_A6XX_GMU_GENERAL_7, 0);
+	a6xx_gmu_clear_warm_boot_marker(gmu);
 
 	adreno_gpu->funcs->bus_halt(adreno_gpu, true);
 
@@ -1430,10 +1453,7 @@ disable_irq:
 	 * firmware booted is known.  Clear it on failure so the next resume
 	 * does not try a warm boot with uninitialized firmware.
 	 */
-	if (adreno_is_a7xx(adreno_gpu) || adreno_is_a8xx(adreno_gpu))
-		a6xx_cx_misc_write(a6xx_gpu, REG_A7XX_CX_MISC_TCM_RET_CNTL, 0);
-	else if (gmu->legacy)
-		gmu_write(gmu, REG_A6XX_GMU_GENERAL_7, 0);
+	a6xx_gmu_clear_warm_boot_marker(gmu);
 
 	disable_irq(gmu->gmu_irq);
 	a6xx_rpmh_stop(gmu);

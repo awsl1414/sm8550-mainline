@@ -527,14 +527,14 @@ static void recover_worker(struct kthread_work *work)
 		get_comm_cmdline(submit, &comm, &cmd);
 
 		if (comm && cmd) {
-			DRM_DEV_ERROR(dev->dev, "%s: offending task: %s (%s)\n",
-				      gpu->name, comm, cmd);
+			dev_err(dev->dev, "%s: offending task: %s (%s)\n",
+				gpu->name, comm, cmd);
 
 			msm_rd_dump_submit(priv->hangrd, submit,
 					   "offending task: %s (%s)", comm, cmd);
 		} else {
-			DRM_DEV_ERROR(dev->dev, "%s: offending task: unknown\n",
-				      gpu->name);
+			dev_err(dev->dev, "%s: offending task: unknown\n",
+				gpu->name);
 
 			msm_rd_dump_submit(priv->hangrd, submit, NULL);
 		}
@@ -545,9 +545,9 @@ static void recover_worker(struct kthread_work *work)
 		 * blame the pending submit or capture crashstate while the GPU
 		 * may not be powered/initialized.
 		 */
-		DRM_DEV_ERROR(dev->dev,
-			      "%s: retrying recovery after failed hw_init\n",
-			      gpu->name);
+		dev_err(dev->dev,
+			"%s: retrying recovery after failed hw_init\n",
+			gpu->name);
 	}
 
 	/*
@@ -556,13 +556,11 @@ static void recover_worker(struct kthread_work *work)
 	 * around their runtime suspend/resume cycle, so it must be held even
 	 * when there is no crashstate to capture.
 	 */
-	ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
 	if (ret) {
-		DRM_DEV_ERROR(dev->dev,
-			      "%s: runtime resume failed during recovery: %d\n",
-			      gpu->name, ret);
-		/* pm_runtime_get_sync() still took a usage reference */
-		pm_runtime_put_noidle(&gpu->pdev->dev);
+		dev_err(dev->dev,
+			"%s: runtime resume failed during recovery: %d\n",
+			gpu->name, ret);
 		if (!hw_init_failed) {
 			memalloc_noreclaim_restore(noreclaim_flag);
 			kfree(cmd);
@@ -604,9 +602,9 @@ static void recover_worker(struct kthread_work *work)
 	priv->disable_err_irq = false;
 
 	if (gpu->recover_failures >= MSM_GPU_MAX_RECOVER_FAILURES) {
-		DRM_DEV_ERROR(dev->dev,
-			      "%s: recovery failed %u times, not retrying\n",
-			      gpu->name, gpu->recover_failures);
+		dev_err(dev->dev,
+			"%s: recovery failed %u times, not retrying\n",
+			gpu->name, gpu->recover_failures);
 		goto recover_failed_with_runtime;
 	}
 
@@ -614,10 +612,10 @@ static void recover_worker(struct kthread_work *work)
 
 	if (gpu->needs_hw_init) {
 		gpu->recover_failures++;
-		DRM_DEV_ERROR(dev->dev,
-			      "%s: hw_init still failing after recovery (attempt %u/%u)\n",
-			      gpu->name, gpu->recover_failures,
-			      MSM_GPU_MAX_RECOVER_FAILURES);
+		dev_err(dev->dev,
+			"%s: hw_init still failing after recovery (attempt %u/%u)\n",
+			gpu->name, gpu->recover_failures,
+			MSM_GPU_MAX_RECOVER_FAILURES);
 		goto recover_failed_with_runtime;
 	}
 
@@ -690,13 +688,11 @@ static void msm_gpu_fault_crashstate_capture_locked(struct msm_gpu *gpu,
 		get_comm_cmdline(submit, &comm, &cmd);
 
 	/* Record the crash state */
-	ret = pm_runtime_get_sync(&gpu->pdev->dev);
+	ret = pm_runtime_resume_and_get(&gpu->pdev->dev);
 	if (ret) {
-		DRM_DEV_ERROR(&gpu->pdev->dev,
-			      "%s: runtime resume failed during fault capture: %d\n",
-			      gpu->name, ret);
-		/* pm_runtime_get_sync() still took a usage reference */
-		pm_runtime_put_noidle(&gpu->pdev->dev);
+		dev_err(&gpu->pdev->dev,
+			"%s: runtime resume failed during fault capture: %d\n",
+			gpu->name, ret);
 	} else {
 		if (submit) {
 			/*
@@ -1030,9 +1026,9 @@ void msm_gpu_submit(struct msm_gpu *gpu, struct msm_gem_submit *submit)
 		 * freshly submitted job as a new hang.
 		 */
 		gpu->hw_init_recovery_pending = true;
-		DRM_DEV_ERROR(gpu->dev->dev,
-			      "%s: hw_init failed (%d), deferring to recovery worker\n",
-			      gpu->name, ret);
+		dev_err(gpu->dev->dev,
+			"%s: hw_init failed (%d), deferring to recovery worker\n",
+			gpu->name, ret);
 		kthread_queue_work(gpu->worker, &gpu->recover_work);
 	} else {
 		gpu->funcs->submit(gpu, submit);

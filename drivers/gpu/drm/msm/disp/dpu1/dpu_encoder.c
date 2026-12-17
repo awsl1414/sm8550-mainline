@@ -78,6 +78,10 @@ static void dpu_encoder_seamless_kickoff_pre(
 		struct drm_encoder *drm_enc,
 		const struct drm_display_mode *old_mode,
 		const struct drm_display_mode *new_mode);
+static void dpu_encoder_seamless_pre_kickoff(
+		struct drm_encoder *drm_enc,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode);
 
 /**
  * enum dpu_enc_rc_events - events for resource control state machine
@@ -2301,14 +2305,6 @@ static int dpu_encoder_seamless_wait_for_vblank_active(
 	return dpu_encoder_seamless_wait_for_active(drm_enc, mode);
 }
 
-static void dpu_encoder_seamless_timing_flush(struct drm_encoder *drm_enc)
-{
-	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
-
-	if (msm_dsi)
-		msm_dsi_manager_seamless_timing_flush(msm_dsi);
-}
-
 static void dpu_encoder_seamless_kickoff_pre(
 		struct drm_encoder *drm_enc,
 		const struct drm_display_mode *old_mode,
@@ -2337,7 +2333,7 @@ static void dpu_encoder_seamless_kickoff_pre(
 	 * Real ordering of a seamless commit is:
 	 *   1. panel pre-kickoff command (old timing still running),
 	 *   2. N81A 60 Hz -> non-120 Hz only: wait one vblank + active window,
-	 *   3. latch DSI timing (TIMING_FLUSH) and program DPU INTF timings,
+	 *   3. latch DSI timing (TIMING_FLUSH) and arm DPU INTF timing flushes,
 	 *   4. caller triggers CTL_FLUSH,
 	 *   5. panel post-kickoff command (0xB2/0xB3) after the physical
 	 *      encoders have kicked off.
@@ -2347,7 +2343,8 @@ static void dpu_encoder_seamless_kickoff_pre(
 	 * dpu_kms_prepare_commit(); only this final flush write is deferred
 	 * here so DSI and DPU timing never diverge on an error path.
 	 */
-	dpu_encoder_seamless_timing_flush(drm_enc);
+	if (msm_dsi)
+		msm_dsi_manager_seamless_timing_flush(msm_dsi);
 	dpu_encoder_seamless_pre_kickoff(drm_enc, old_mode, new_mode);
 }
 
@@ -2377,9 +2374,9 @@ int dpu_encoder_prepare_seamless_mode(struct drm_encoder *drm_enc,
 						 &crtc_state->adjusted_mode);
 }
 
-void dpu_encoder_seamless_pre_kickoff(struct drm_encoder *drm_enc,
-				      const struct drm_display_mode *old_mode,
-				      const struct drm_display_mode *new_mode)
+static void dpu_encoder_seamless_pre_kickoff(struct drm_encoder *drm_enc,
+					     const struct drm_display_mode *old_mode,
+					     const struct drm_display_mode *new_mode)
 {
 	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
 	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);

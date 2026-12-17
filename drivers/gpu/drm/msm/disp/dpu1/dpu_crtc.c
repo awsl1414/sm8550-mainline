@@ -1554,9 +1554,10 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	if (crtc_state->gamma_lut &&
 	    crtc_state->gamma_lut->length !=
 			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut)) {
-		DRM_ERROR("invalid gamma_lut length %zu, expected %zu\n",
-			  crtc_state->gamma_lut->length,
-			  DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
+		dev_err(crtc->dev->dev,
+			"invalid gamma_lut length %zu, expected %zu\n",
+			crtc_state->gamma_lut->length,
+			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
 		return -EINVAL;
 	}
 

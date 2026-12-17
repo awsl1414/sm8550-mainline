@@ -36,9 +36,7 @@ struct panel_info {
 	struct gpio_desc *reset_gpio;
 	struct regulator_bulk_data supplies[3];
 	/* GPIO-switched rails that the bootloader leaves enabled */
-	struct regulator *vddi;
-	struct regulator *vddd;
-	struct regulator *vci;
+	struct regulator_bulk_data gpio_supplies[3];
 	struct mutex mode_lock;
 };
 
@@ -360,59 +358,42 @@ static void nt36532e_reset(struct panel_info *pinfo)
 
 static void nt36532e_disable_gpio_rails(struct panel_info *pinfo)
 {
-	if (pinfo->vci) {
-		regulator_disable(pinfo->vci);
+	if (pinfo->gpio_supplies[2].consumer) {
+		regulator_disable(pinfo->gpio_supplies[2].consumer);
 		usleep_range(2000, 3000);
 	}
-	if (pinfo->vddd) {
-		regulator_disable(pinfo->vddd);
+	if (pinfo->gpio_supplies[1].consumer) {
+		regulator_disable(pinfo->gpio_supplies[1].consumer);
 		usleep_range(2000, 3000);
 	}
-	if (pinfo->vddi)
-		regulator_disable(pinfo->vddi);
+	if (pinfo->gpio_supplies[0].consumer)
+		regulator_disable(pinfo->gpio_supplies[0].consumer);
 }
 
 static int nt36532e_enable_gpio_rails(struct panel_info *pinfo)
 {
-	int ret;
+	static const unsigned int delays_us[] = { 15000, 2000, 2000 };
+	int i, ret;
 
-	if (pinfo->vddi) {
-		ret = regulator_enable(pinfo->vddi);
+	for (i = 0; i < ARRAY_SIZE(pinfo->gpio_supplies); i++) {
+		struct regulator *reg = pinfo->gpio_supplies[i].consumer;
+
+		if (!reg)
+			continue;
+
+		ret = regulator_enable(reg);
 		if (ret) {
-			dev_err(pinfo->panel.dev, "failed to enable vddi: %d\n", ret);
+			dev_err(pinfo->panel.dev, "failed to enable %s: %d\n",
+				pinfo->gpio_supplies[i].supply, ret);
+			while (i-- > 0)
+				if (pinfo->gpio_supplies[i].consumer)
+					regulator_disable(pinfo->gpio_supplies[i].consumer);
 			return ret;
 		}
-		usleep_range(15000, 16000);
-	}
-
-	if (pinfo->vddd) {
-		ret = regulator_enable(pinfo->vddd);
-		if (ret) {
-			dev_err(pinfo->panel.dev, "failed to enable vddd: %d\n", ret);
-			goto err_vddd;
-		}
-		usleep_range(2000, 3000);
-	}
-
-	if (pinfo->vci) {
-		ret = regulator_enable(pinfo->vci);
-		if (ret) {
-			dev_err(pinfo->panel.dev, "failed to enable vci: %d\n", ret);
-			goto err_vci;
-		}
-		usleep_range(2000, 3000);
+		usleep_range(delays_us[i], delays_us[i] + 1000);
 	}
 
 	return 0;
-
-err_vci:
-	if (pinfo->vddd)
-		regulator_disable(pinfo->vddd);
-err_vddd:
-	if (pinfo->vddi)
-		regulator_disable(pinfo->vddi);
-
-	return ret;
 }
 
 static int nt36532e_prepare(struct drm_panel *panel)
@@ -664,26 +645,19 @@ static int nt36532e_probe(struct mipi_dsi_device *dsi)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to get regulators\n");
 
-	pinfo->vddi = devm_regulator_get_optional(dev, "vddi");
-	if (IS_ERR(pinfo->vddi)) {
-		ret = PTR_ERR(pinfo->vddi);
-		if (ret != -ENODEV)
-			return dev_err_probe(dev, ret, "failed to get vddi regulator\n");
-		pinfo->vddi = NULL;
-	}
-	pinfo->vddd = devm_regulator_get_optional(dev, "vddd");
-	if (IS_ERR(pinfo->vddd)) {
-		ret = PTR_ERR(pinfo->vddd);
-		if (ret != -ENODEV)
-			return dev_err_probe(dev, ret, "failed to get vddd regulator\n");
-		pinfo->vddd = NULL;
-	}
-	pinfo->vci = devm_regulator_get_optional(dev, "vci");
-	if (IS_ERR(pinfo->vci)) {
-		ret = PTR_ERR(pinfo->vci);
-		if (ret != -ENODEV)
-			return dev_err_probe(dev, ret, "failed to get vci regulator\n");
-		pinfo->vci = NULL;
+	pinfo->gpio_supplies[0].supply = "vddi";
+	pinfo->gpio_supplies[1].supply = "vddd";
+	pinfo->gpio_supplies[2].supply = "vci";
+	for (i = 0; i < ARRAY_SIZE(pinfo->gpio_supplies); i++) {
+		pinfo->gpio_supplies[i].consumer =
+			devm_regulator_get_optional(dev, pinfo->gpio_supplies[i].supply);
+		if (IS_ERR(pinfo->gpio_supplies[i].consumer)) {
+			ret = PTR_ERR(pinfo->gpio_supplies[i].consumer);
+			if (ret != -ENODEV)
+				return dev_err_probe(dev, ret, "failed to get %s regulator\n",
+						     pinfo->gpio_supplies[i].supply);
+			pinfo->gpio_supplies[i].consumer = NULL;
+		}
 	}
 
 	pinfo->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);

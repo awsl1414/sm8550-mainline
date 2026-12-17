@@ -113,7 +113,6 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
 	bool coredump_timeout = false;
 	int ret;
 	u32 val;
-	struct a6xx_gpu *a6xx_gpu = container_of(gmu, struct a6xx_gpu, gmu);
 
 	do {
 		/* Wait for a response */
@@ -123,30 +122,19 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
 		if (!ret)
 			break;
 
-		if (completion_done(&a6xx_gpu->base.fault_coredump_done))
+		if (!a6xx_gmu_wait_for_fault_coredump(gmu, &coredump_timeout))
 			break;
-
-		/* We may timeout because the GMU is temporarily wedged from
-		 * pending faults from the GPU and we are taking a devcoredump.
-		 * Wait until the MMU is resumed and try again.  Keep a bounded
-		 * safety net so a lost completion cannot hang the caller forever.
-		 */
-		if (!wait_for_completion_timeout(&a6xx_gpu->base.fault_coredump_done,
-						 msecs_to_jiffies(2000))) {
-			coredump_timeout = true;
-			break;
-		}
 	} while (true);
 
 	if (ret) {
 		if (coredump_timeout)
-			DRM_DEV_ERROR(gmu->dev,
-				      "Message %s id %d timed out waiting for fault coredump completion (2s)\n",
-				      a6xx_hfi_msg_id[id], seqnum);
+			dev_err(gmu->dev,
+				"Message %s id %d timed out waiting for fault coredump completion (2s)\n",
+				a6xx_hfi_msg_id[id], seqnum);
 		else
-			DRM_DEV_ERROR(gmu->dev,
-				      "Message %s id %d timed out waiting for response\n",
-				      a6xx_hfi_msg_id[id], seqnum);
+			dev_err(gmu->dev,
+				"Message %s id %d timed out waiting for response\n",
+				a6xx_hfi_msg_id[id], seqnum);
 		return -ETIMEDOUT;
 	}
 

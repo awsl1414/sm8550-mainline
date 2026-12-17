@@ -1513,8 +1513,8 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
 	int ret;
 	uint64_t dma_base;
-	bool triggered, use_dma_schedule;
-	u32 schedule_line = 0;
+	struct msm_dsi_dma_schedule schedule = {};
+	bool triggered;
 
 	ret = cfg_hnd->ops->dma_base_get(msm_host, &dma_base);
 	if (ret) {
@@ -1529,13 +1529,12 @@ static int dsi_cmd_dma_tx(struct msm_dsi_host *msm_host, int len)
 	 * cmd_xfer_commit() so the wait and the register write cannot
 	 * disagree if VIDEO_MODE_ENGINE_BUSY changes between the two.
 	 */
-	use_dma_schedule = dsi_use_dma_schedule(msm_host, &schedule_line);
-	if (!use_dma_schedule)
+	schedule.enabled = dsi_use_dma_schedule(msm_host, &schedule.line);
+	if (!schedule.enabled)
 		dsi_wait4video_eng_busy(msm_host);
 
 	triggered = msm_dsi_manager_cmd_xfer_trigger(msm_host->id, dma_base,
-						     len, use_dma_schedule,
-						     schedule_line);
+						     len, &schedule);
 	if (triggered) {
 		ret = wait_for_completion_timeout(&msm_host->dma_comp,
 					msecs_to_jiffies(200));
@@ -2457,13 +2456,13 @@ int msm_dsi_host_cmd_rx(struct mipi_dsi_host *host,
 }
 
 void msm_dsi_host_cmd_xfer_commit(struct mipi_dsi_host *host, u32 dma_base,
-				  u32 len, bool use_dma_schedule,
-				  u32 schedule_line)
+				  u32 len,
+				  const struct msm_dsi_dma_schedule *schedule)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
-	if (use_dma_schedule)
-		dsi_schedule_dma_cmd(msm_host, schedule_line);
+	if (schedule->enabled)
+		dsi_schedule_dma_cmd(msm_host, schedule->line);
 	dsi_write(msm_host, REG_DSI_DMA_BASE, dma_base);
 	dsi_write(msm_host, REG_DSI_DMA_LEN, len);
 	dsi_write(msm_host, REG_DSI_TRIG_DMA, 1);

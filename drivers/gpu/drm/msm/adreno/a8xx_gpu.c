@@ -937,9 +937,9 @@ void a8xx_recover(struct msm_gpu *gpu)
 
 	ret = msm_gpu_hw_init(gpu);
 	if (ret) {
-		DRM_DEV_ERROR(&gpu->pdev->dev,
-			      "%s: hw_init failed during recovery: %d\n",
-			      gpu->name, ret);
+		dev_err(&gpu->pdev->dev,
+			"%s: hw_init failed during recovery: %d\n",
+			gpu->name, ret);
 		/* Keep hung set so the next stop forces a cold boot. */
 	} else {
 		a6xx_gpu->hung = false;

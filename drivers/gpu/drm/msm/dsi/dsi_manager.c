@@ -680,7 +680,7 @@ restore_host0:
 }
 
 bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len,
-				      bool use_dma_schedule, u32 schedule_line)
+				      const struct msm_dsi_dma_schedule *schedule)
 {
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
@@ -690,11 +690,9 @@ bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len,
 		return false;
 
 	if (IS_SYNC_NEEDED() && msm_dsi1)
-		msm_dsi_host_cmd_xfer_commit(msm_dsi1->host, dma_base, len,
-					     use_dma_schedule, schedule_line);
+		msm_dsi_host_cmd_xfer_commit(msm_dsi1->host, dma_base, len, schedule);
 
-	msm_dsi_host_cmd_xfer_commit(host, dma_base, len,
-				     use_dma_schedule, schedule_line);
+	msm_dsi_host_cmd_xfer_commit(host, dma_base, len, schedule);
 
 	return true;
 }
