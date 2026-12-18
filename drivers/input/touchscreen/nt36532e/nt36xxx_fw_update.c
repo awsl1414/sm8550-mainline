@@ -900,5 +900,6 @@ void Boot_Update_Firmware(struct work_struct *work)
 	//nvt_set_custom_cmd(0x07, 0x00);
 	mutex_unlock(&ts->lock);
 	nvt_power_supply_restore();
+	complete(&ts->boot_fw_done);
 }
 #endif /* BOOT_UPDATE_FIRMWARE */

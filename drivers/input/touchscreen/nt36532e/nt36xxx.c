@@ -1345,6 +1345,10 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 
 	mutex_lock(&ts->lock);
 
+	if (!READ_ONCE(ts->driver_ready)) {
+		goto XFER_ERROR;
+	}
+
 	if (ts->dev_pm_suspend) {
 		ret = wait_for_completion_timeout(&ts->dev_pm_suspend_completion, msecs_to_jiffies(500));
 		if (!ret) {
@@ -1720,6 +1724,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->ic_state = NVT_IC_INIT;
 	ts->dev_pm_suspend = false;
 	init_completion(&ts->dev_pm_suspend_completion);
+	init_completion(&ts->boot_fw_done);
 
 #if BOOT_UPDATE_FIRMWARE
 	nvt_fwu_wq = alloc_workqueue("nvt_fwu_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
@@ -1775,7 +1780,18 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	if (ret)
 		goto err_create_thp_proc;
 
+	/*
+	 * The boot firmware update runs on nvt_fwu_wq while the IC is still in
+	 * bootloader mode. Enabling the IRQ before it finishes lets the handler
+	 * read the pre-firmware event buffer (0xFD/0xFE) and kick off the WDT
+	 * recovery path concurrently with the boot download.
+	 */
+	if (!wait_for_completion_timeout(&ts->boot_fw_done,
+					 msecs_to_jiffies(3000)))
+		NVT_ERR("boot firmware update timed out\n");
+
 	bTouchIsAwake = 1;
+	WRITE_ONCE(ts->driver_ready, true);
 	NVT_LOG("end\n");
 
 	nvt_irq_enable(true);
@@ -2041,6 +2057,11 @@ static int32_t nvt_ts_resume(struct device *dev)
 		return 0;
 	}
 
+	if (!READ_ONCE(ts->driver_ready)) {
+		NVT_LOG("driver not ready, skip resume\n");
+		return 0;
+	}
+
 	/* Rails were cut in suspend, so bring them back before anything else. */
 	if (nvt_ts_rails_set(ts, true))
 		return -EIO;
@@ -2059,12 +2080,14 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	ts->ic_state = NVT_IC_RESUME_IN;
 
-	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
-	if (nvt_update_firmware(ts->fw_name)) {
+	/*
+	 * Please make sure display reset(RESX) sequence and mipi dsi cmds sent
+	 * before this.  The controller reports RESET_STATE_INIT (0xA0) after
+	 * the download and only leaves it once the idle/doze commands below
+	 * are sent, so waiting for RESET_STATE_REK here only times out.
+	 */
+	if (nvt_update_firmware(ts->fw_name))
 		NVT_ERR("download firmware failed, ignore check fw state\n");
-	} else {
-		nvt_check_fw_reset_state(RESET_STATE_REK);
-	}
 
 	nvt_irq_enable(true);
 
@@ -2101,7 +2124,7 @@ static int panel_prepared(struct drm_panel_follower *follower)
 
 	ts->panel_on = true;
 
-	if (!ts->event_wq) {
+	if (!READ_ONCE(ts->driver_ready) || !ts->event_wq) {
 		return 0;
 	}
 
