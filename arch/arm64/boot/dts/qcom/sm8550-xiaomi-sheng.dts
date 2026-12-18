@@ -411,7 +411,7 @@
 		};
 
 		wlan-thermal {
-			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX3_THM_100K_PU(1)>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_GPIO_100K_PU(1)>;
 
 			trips {
 				trip-point0 {
