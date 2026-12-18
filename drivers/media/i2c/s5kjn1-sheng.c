@@ -34,10 +34,14 @@
 #define S5KJN1_EXPOSURE_DEFAULT		1024
 
 #define S5KJN1_REG_GAIN			CCI_REG16(0x0204)
-/* Min 1.0, Max 64.0, Mul 32 */
-#define S5KJN1_ANA_GAIN_MIN		32
-#define S5KJN1_ANA_GAIN_MAX		2048
-#define S5KJN1_ANA_GAIN_DEFAULT		1024
+/*
+ * Real gain 1..64, as exposed by the upstream s5kjn1 driver. The sensor
+ * register holds the gain multiplied by 32 (1.0x = 32).
+ */
+#define S5KJN1_AGAIN_MIN		1
+#define S5KJN1_AGAIN_MAX		64
+#define S5KJN1_AGAIN_DEFAULT		6
+#define S5KJN1_AGAIN_SHIFT		5
 
 #define S5KJN1_REG_FRAME_LENGTH		CCI_REG16(0x0340)
 #define S5KJN1_FRAME_LENGTH_MAX		0xffff
@@ -1305,8 +1309,8 @@ static const struct s5kjn1_mode supported_modes[] = {
 		},
 		.line_length = 8688,
 		.frame_length = 6400,
-		.max_again = 512,
-		.again = 256,
+		.max_again = 16,
+		.again = 8,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_8160x6120_regs),
 			.regs = s5kjn1_8160x6120_regs,
@@ -1324,8 +1328,8 @@ static const struct s5kjn1_mode supported_modes[] = {
 		},
 		.line_length = 5888,
 		.frame_length = 3164,
-		.max_again = S5KJN1_ANA_GAIN_MAX,
-		.again = S5KJN1_ANA_GAIN_DEFAULT,
+		.max_again = S5KJN1_AGAIN_MAX,
+		.again = 32,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_4080x3060_regs),
 			.regs = s5kjn1_4080x3060_regs,
@@ -1343,8 +1347,8 @@ static const struct s5kjn1_mode supported_modes[] = {
 		},
 		.line_length = 5888,
 		.frame_length = 3164,
-		.max_again = S5KJN1_ANA_GAIN_MAX,
-		.again = S5KJN1_ANA_GAIN_DEFAULT,
+		.max_again = S5KJN1_AGAIN_MAX,
+		.again = 32,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_4080x2296_regs),
 			.regs = s5kjn1_4080x2296_regs,
@@ -1362,8 +1366,8 @@ static const struct s5kjn1_mode supported_modes[] = {
 		},
 		.line_length = 4096,
 		.frame_length = 2274,
-		.max_again = S5KJN1_ANA_GAIN_MAX,
-		.again = S5KJN1_ANA_GAIN_DEFAULT,
+		.max_again = S5KJN1_AGAIN_MAX,
+		.again = 32,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_3840x2160_regs),
 			.regs = s5kjn1_3840x2160_regs,
@@ -1599,7 +1603,7 @@ static int s5kjn1_set_fmt(struct v4l2_subdev *sd,
 	} else {
 		s5kjn1->cur_mode = mode;
 
-		__v4l2_ctrl_modify_range(s5kjn1->again, S5KJN1_ANA_GAIN_MIN,
+		__v4l2_ctrl_modify_range(s5kjn1->again, S5KJN1_AGAIN_MIN,
 					 mode->max_again, 1,
 					 mode->again);
 
@@ -1697,7 +1701,8 @@ static int s5kjn1_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_EXPO, ctrl->val, NULL);
 		break;
 	case V4L2_CID_ANALOGUE_GAIN:
-		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_GAIN, ctrl->val, NULL);
+		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_GAIN,
+				ctrl->val << S5KJN1_AGAIN_SHIFT, NULL);
 		break;
 	case V4L2_CID_VBLANK:
 		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_FRAME_LENGTH,
@@ -1791,7 +1796,7 @@ static int s5kjn1_initialize_controls(struct s5kjn1 *s5kjn1)
 					      S5KJN1_EXPOSURE_DEFAULT);
 
 	s5kjn1->again = v4l2_ctrl_new_std(handler, &s5kjn1_ctrl_ops,
-			  V4L2_CID_ANALOGUE_GAIN, S5KJN1_ANA_GAIN_MIN,
+			  V4L2_CID_ANALOGUE_GAIN, S5KJN1_AGAIN_MIN,
 			  mode->max_again, 1,
 			  mode->again);
 
