@@ -362,6 +362,11 @@
 	};
 
 	thermal-zones {
+		/* Drop duplicate SoC thermal zones that shadow cdsp0..3 on sheng; keep them in sm8550.dtsi for qcs8550-ayaneo-pocket-ds. */
+		/delete-node/ gpuss-3-thermal;
+		/delete-node/ gpuss-4-thermal;
+		/delete-node/ gpuss-5-thermal;
+		/delete-node/ gpuss-6-thermal;
 		quiet-thermal {
 			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX1_THM_100K_PU(1)>;
 
@@ -411,7 +416,7 @@
 		};
 
 		wlan-thermal {
-			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX3_THM_100K_PU(1)>;
+			thermal-sensors = <&pmk8550_vadc ADC5_GEN3_AMUX4_GPIO_100K_PU(1)>;
 
 			trips {
 				trip-point0 {
