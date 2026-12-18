@@ -414,6 +414,11 @@ static void nvt_power_supply_work(struct work_struct *work)
 	int supplied;
 	int ret;
 
+	/*
+	 * nvt_power_supply_restore() runs from the IRQ handler with ts->lock
+	 * held and takes power_supply_lock, so take them in the same order.
+	 */
+	mutex_lock(&ts_core->lock);
 	mutex_lock(&ts_core->power_supply_lock);
 	if (READ_ONCE(bTouchIsAwake) != 1)
 		goto out;
@@ -424,6 +429,8 @@ static void nvt_power_supply_work(struct work_struct *work)
 
 	ts_core->power_supply_status = supplied;
 	command[1] = supplied ? 0x53 : 0x51;
+	if (nvt_set_page(ts_core->mmap->EVENT_BUF_ADDR))
+		goto out;
 	ret = CTP_SPI_WRITE(ts_core->client, command, sizeof(command));
 	if (ret)
 		NVT_ERR("USB status set failed, ret=%d\n", ret);
@@ -432,6 +439,7 @@ static void nvt_power_supply_work(struct work_struct *work)
 
 out:
 	mutex_unlock(&ts_core->power_supply_lock);
+	mutex_unlock(&ts_core->lock);
 }
 
 static int nvt_power_supply_callback(struct notifier_block *nb,
@@ -1357,14 +1365,15 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		}
 	}
 
-	if (READ_ONCE(ts->thp_capture_enabled)) {
-		ret = nvt_thp_read_frame(fw_state);
-		frame_captured = ret >= 0;
-	} else {
-		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
-		fw_state[0] = 0;
-		ret = CTP_SPI_READ(ts->client, fw_state, sizeof(fw_state));
-	}
+	/*
+	 * Xiaomi's THP firmware expects the host to drain the complete event
+	 * frame (256-byte event buffer + THP frame) on every interrupt, as the
+	 * vendor driver does. Reading only the first 7 bytes leaves the frame
+	 * unconsumed and the controller's watchdog resets the firmware, which
+	 * then reports 0xFD until it is re-downloaded.
+	 */
+	ret = nvt_thp_read_frame(fw_state);
+	frame_captured = ret >= 0 && READ_ONCE(ts->thp_capture_enabled);
 	if (ret < 0) {
 		NVT_ERR("CTP_SPI_READ failed.(%d)\n", ret);
 		goto XFER_ERROR;
@@ -1656,7 +1665,13 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	/* If the device follows a DRM panel, configure panel follower */
 	if (drm_is_panel_follower(&client->dev)) {
 		ts->panel_follower.funcs = &nt36xxx_panel_follower_funcs;
-		devm_drm_panel_add_follower(&client->dev, &ts->panel_follower);
+		ret = drm_panel_add_follower(&client->dev, &ts->panel_follower);
+		if (ret) {
+			if (ret != -EPROBE_DEFER)
+				NVT_ERR("failed to add panel follower: %d\n", ret);
+			goto err_chipvertrim_failed;
+		}
+		ts->panel_follower_registered = true;
 	}
 #endif
 
@@ -1827,6 +1842,12 @@ err_create_nvt_fwu_wq_failed:
 	free_irq(client->irq, ts);
 err_int_request_failed:
 err_panelwait_failed:
+#if defined(CONFIG_DRM_PANEL)
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
+	}
+#endif
 err_chipvertrim_failed:
 	vfree(ts->thp_stream_buf);
 	ts->thp_stream_buf = NULL;
@@ -1866,6 +1887,18 @@ return:
 static void nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
+
+#if defined(CONFIG_DRM_PANEL)
+	/*
+	 * Removing the follower may invoke the panel callbacks -> nvt_ts_suspend,
+	 * so detach while ts, its locks and workqueue are still alive. A devm
+	 * action would run after ts is freed and dereference NULL.
+	 */
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
+	}
+#endif
 
 	bTouchIsAwake = 0;
 	nvt_ts_rails_set(ts, false);
@@ -1930,6 +1963,13 @@ static void nvt_ts_remove(struct spi_device *client)
 static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
+
+#if defined(CONFIG_DRM_PANEL)
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
+	}
+#endif
 
 	nvt_irq_enable(false);
 	nvt_ts_rails_set(ts, false);
@@ -2134,7 +2174,14 @@ static int panel_prepared(struct drm_panel_follower *follower)
 	return 0;
 }
 
-static int panel_unpreparing(struct drm_panel_follower *follower)
+/*
+ * Suspend before the panel is disabled (not in panel_unpreparing, which runs
+ * after the display-off/sleep-in DSI commands). The touch MCU is disturbed
+ * while the panel powers down and otherwise reports 0xFD, which trips the
+ * firmware WDT recovery path. The vendor driver suspends on the same early
+ * blank point.
+ */
+static int panel_disabling(struct drm_panel_follower *follower)
 {
 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
 
@@ -2145,8 +2192,24 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
 	return nvt_ts_suspend(&ts->client->dev);
 }
 
+static int panel_unpreparing(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
+
+	ts->panel_on = false;
+
+	/*
+	 * Normally panel_disabling() has already suspended the touchscreen; this
+	 * covers a prepared-but-not-enabled panel being unprepared.
+	 */
+	if (ts->event_wq)
+		flush_workqueue(ts->event_wq);
+	return nvt_ts_suspend(&ts->client->dev);
+}
+
 static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs = {
 	.panel_prepared = panel_prepared,
+	.panel_disabling = panel_disabling,
 	.panel_unpreparing = panel_unpreparing,
 };
 #endif

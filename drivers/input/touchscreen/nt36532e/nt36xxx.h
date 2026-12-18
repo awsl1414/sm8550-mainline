@@ -144,6 +144,7 @@ struct nvt_ts_data {
 	int power_supply_status;
 	bool power_supply_registered;
 	bool panel_on;
+	bool panel_follower_registered;
 	bool driver_ready;
 	struct mutex thp_lock; /* protects the frame buffer and stream FIFO */
 	u8 *thp_frame;
