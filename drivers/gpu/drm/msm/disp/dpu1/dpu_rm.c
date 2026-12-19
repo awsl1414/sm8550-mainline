@@ -336,21 +336,24 @@ static bool _dpu_rm_check_lm_and_get_connected_blks(struct dpu_rm *rm,
 		return true;
 
 	idx = lm_cfg->dspp - DSPP_0;
-	if (idx < 0 || idx >= ARRAY_SIZE(rm->dspp_blks) || !rm->dspp_blks[idx] ||
-	    reserved_by_other(global_state->dspp_to_crtc_id, idx, crtc_id)) {
-		/*
-		 * DSPP blocks are hardwired to their LM.  When color management
-		 * is requested the LM must have a free DSPP; otherwise the
-		 * reservation is optional so CRTCs using DSPP-less LMs still
-		 * work for plain scanout.
-		 */
+	/*
+	 * DSPP blocks are hardwired to their LM.  When color management is
+	 * requested the LM must have a free DSPP; otherwise the reservation is
+	 * optional so CRTCs using DSPP-less LMs still work for plain scanout.
+	 */
+	if (idx < 0 || idx >= ARRAY_SIZE(rm->dspp_blks) || !rm->dspp_blks[idx]) {
 		if (topology->dspp_required) {
-			if (idx < 0 || idx >= ARRAY_SIZE(rm->dspp_blks) ||
-			    !rm->dspp_blks[idx])
-				DPU_ERROR("LM_%d, invalid DSPP_%d\n", lm_idx, idx);
-			else
-				DPU_DEBUG("LM_%d DSPP_%d already reserved\n",
-					  lm_idx, idx);
+			DPU_ERROR("LM_%d, invalid DSPP_%d\n", lm_idx, idx);
+			return false;
+		}
+		*dspp_idx = -1;
+		return true;
+	}
+
+	if (reserved_by_other(global_state->dspp_to_crtc_id, idx, crtc_id)) {
+		if (topology->dspp_required) {
+			DPU_DEBUG("LM_%d DSPP_%d already reserved\n",
+				  lm_idx, idx);
 			return false;
 		}
 		*dspp_idx = -1;

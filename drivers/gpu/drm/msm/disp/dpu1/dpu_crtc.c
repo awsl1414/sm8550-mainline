@@ -1119,8 +1119,9 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
 		/* acquire bandwidth and other resources */
 		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
-	} else
+	} else {
 		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+	}
 
 	reinit_completion(&dpu_crtc->frame_done_comp);
 
@@ -1128,6 +1129,7 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 
 	if (drm_crtc_in_clone_mode(crtc->state)) {
 		if (dpu_crtc_kickoff_clone_mode(crtc)) {
+			dpu_crtc->play_count--;
 			atomic_dec(&dpu_crtc->frame_pending);
 			goto end;
 		}
@@ -1580,10 +1582,9 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	if (crtc_state->gamma_lut &&
 	    crtc_state->gamma_lut->length !=
 			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut)) {
-		dev_err(crtc->dev->dev,
-			"invalid gamma_lut length %zu, expected %zu\n",
-			crtc_state->gamma_lut->length,
-			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
+		DRM_DEBUG_ATOMIC("invalid gamma_lut length %zu, expected %zu\n",
+				 crtc_state->gamma_lut->length,
+				 DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
 		return -EINVAL;
 	}
 
