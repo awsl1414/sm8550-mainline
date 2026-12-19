@@ -162,6 +162,7 @@ mkdir -p "$OUT_DIR"
 STAGE="$OUT_DIR/.staging"
 PKGDIR="$STAGE/linux-xiaomi-sheng"
 mkdir -p "$PKGDIR/boot" "$PKGDIR/DEBIAN"
+chmod 0755 "$PKGDIR/DEBIAN"
 
 make -j"$JOBS" "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="$PKGDIR" INSTALL_MOD_STRIP=1 modules_install
 rm -rf "$PKGDIR/lib/modules/${KVER}/build" "$PKGDIR/lib/modules/${KVER}/source"
