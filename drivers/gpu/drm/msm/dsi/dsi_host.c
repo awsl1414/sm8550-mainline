@@ -1245,21 +1245,33 @@ static void dsi_wait4video_done(struct msm_dsi_host *msm_host)
 static bool dsi_use_dma_schedule(struct msm_dsi_host *msm_host, u32 *line_no)
 {
 	const struct msm_dsi_cfg_handler *cfg_hnd = msm_host->cfg_hnd;
-	const struct drm_display_mode *mode = msm_host->mode;
+	const struct drm_display_mode *mode;
 	u32 cur_vtotal, sched_line;
+	bool use_schedule = false;
 
-	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) ||
-	    !msm_host->power_on || !msm_host->enabled || !mode ||
-	    mode->vsync_start <= mode->vdisplay)
+	if (!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO))
 		return false;
 
 	if (cfg_hnd->major != MSM_DSI_VER_MAJOR_6G ||
 	    cfg_hnd->minor < MSM_DSI_6G_VER_MINOR_V2_2_1)
 		return false;
 
+	/*
+	 * Snapshot power/enable state, mode timings, and latched_vtotal under
+	 * dev_mutex so concurrent power_off(), disable(), set_display_mode(),
+	 * seamless_mode_set(), and timing_db_update() cannot race with these
+	 * reads or with REG_DSI_STATUS0. Lock order is cmd_mutex -> dev_mutex;
+	 * dev_mutex never acquires cmd_mutex.
+	 */
+	mutex_lock(&msm_host->dev_mutex);
+	mode = msm_host->mode;
+	if (!msm_host->power_on || !msm_host->enabled || !mode ||
+	    mode->vsync_start <= mode->vdisplay)
+		goto out_unlock;
+
 	if (!(dsi_read(msm_host, REG_DSI_STATUS0) &
 	      DSI_STATUS0_VIDEO_MODE_ENGINE_BUSY))
-		return false;
+		goto out_unlock;
 
 	/*
 	 * Downstream DSI 6G v2.2+ schedules command DMA with
@@ -1291,7 +1303,11 @@ static bool dsi_use_dma_schedule(struct msm_dsi_host *msm_host, u32 *line_no)
 		sched_line = min_t(u32, sched_line, cur_vtotal - 1);
 
 	*line_no = sched_line;
-	return true;
+	use_schedule = true;
+
+out_unlock:
+	mutex_unlock(&msm_host->dev_mutex);
+	return use_schedule;
 }
 
 static void dsi_schedule_dma_cmd(struct msm_dsi_host *msm_host, u32 line_no)
@@ -2558,6 +2574,7 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->dev_mutex);
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), true);
 
@@ -2571,6 +2588,7 @@ int msm_dsi_host_enable(struct mipi_dsi_host *host)
 	 * }
 	 */
 	msm_host->enabled = true;
+	mutex_unlock(&msm_host->dev_mutex);
 	return 0;
 }
 
@@ -2578,6 +2596,7 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->dev_mutex);
 	msm_host->enabled = false;
 	dsi_op_mode_config(msm_host,
 		!!(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO), false);
@@ -2587,6 +2606,7 @@ int msm_dsi_host_disable(struct mipi_dsi_host *host)
 	 * Reset to disable video engine so that we can send off cmd.
 	 */
 	dsi_sw_reset(msm_host);
+	mutex_unlock(&msm_host->dev_mutex);
 
 	return 0;
 }
@@ -2705,7 +2725,9 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	int ret = 0;
 
+	mutex_lock(&msm_host->dev_mutex);
 	if (msm_host->mode) {
 		drm_mode_destroy(msm_host->dev, msm_host->mode);
 		msm_host->mode = NULL;
@@ -2714,10 +2736,11 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 	msm_host->mode = drm_mode_duplicate(msm_host->dev, mode);
 	if (!msm_host->mode) {
 		pr_err("%s: cannot duplicate mode\n", __func__);
-		return -ENOMEM;
+		ret = -ENOMEM;
 	}
+	mutex_unlock(&msm_host->dev_mutex);
 
-	return 0;
+	return ret;
 }
 
 int msm_dsi_host_seamless_mode_set(struct mipi_dsi_host *host,
@@ -2750,14 +2773,22 @@ void msm_dsi_host_seamless_timing_flush(struct mipi_dsi_host *host)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
+	mutex_lock(&msm_host->dev_mutex);
+	if (!msm_host->power_on || !msm_host->enabled ||
+	    !(msm_host->mode_flags & MIPI_DSI_MODE_VIDEO)) {
+		mutex_unlock(&msm_host->dev_mutex);
+		return;
+	}
+
 	/*
 	 * Latch the timing shadow registers programmed by
 	 * msm_dsi_host_seamless_mode_set() at the next VSYNC. This is
 	 * deferred until the seamless kickoff window so DSI and DPU timing
-	 * latch together. Host state was already validated when the timing
-	 * was programmed, so this write cannot fail.
+	 * latch together.
 	 */
+	wmb();
 	dsi_write(msm_host, REG_DSI_TIMING_FLUSH, 1);
+	mutex_unlock(&msm_host->dev_mutex);
 }
 
 int msm_dsi_host_timing_db_update(struct mipi_dsi_host *host, bool enable)
