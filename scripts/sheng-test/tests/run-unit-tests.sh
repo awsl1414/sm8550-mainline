@@ -369,6 +369,7 @@ case "$CMD" in
 	*"id -nG"*) echo "dev i2c" ;;
 	*"transparent_hugepage"*) echo "always [madvise] never" ;;
 	*"zswap/parameters/enabled"*) echo "Y" ;;
+	*"zswap/parameters/shrinker_enabled"*) echo "Y" ;;
 	*"current_governor"*) echo "teo" ;;
 	*"tcp_available_congestion_control"*) echo "reno cubic bbr" ;;
 	*"/sys/kernel/security/lsm"*) echo "lockdown,capability,yama,bpf" ;;

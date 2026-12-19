@@ -47,6 +47,12 @@ fi
 # NOT a kernel log message). Explicitly SKIP when tracefs/event is unavailable
 # or inaccessible rather than returning a false PASS.
 trace_window="${SHENG_DPU_TRACE_SECONDS:-1}"
+case "$trace_window" in
+	''|*[!0-9]*|0)
+		fail "DPU trace window valid" "SHENG_DPU_TRACE_SECONDS must be a positive integer (got '${trace_window}')"
+		trace_window=1
+		;;
+esac
 trace_script=$(cat <<EOF
 set -u
 ev=""

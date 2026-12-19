@@ -191,6 +191,10 @@ check_contains_fixed() {
 check_absent_fixed() {
 	local name="$1" haystack="$2" needle="$3"
 	local matches
+	if [ -z "$haystack" ]; then
+		pass "$name"
+		return 0
+	fi
 	matches="$(printf '%s\n' "$haystack" | grep -F -- "$needle" || true)"
 	if [ -n "$matches" ]; then
 		fail "$name" "found forbidden literal '$needle'" "$matches"
@@ -215,6 +219,10 @@ check_matches_ere() {
 check_absent_ere() {
 	local name="$1" haystack="$2" pattern="$3"
 	local matches
+	if [ -z "$haystack" ]; then
+		pass "$name"
+		return 0
+	fi
 	matches="$(printf '%s\n' "$haystack" | grep -E -- "$pattern" || true)"
 	if [ -n "$matches" ]; then
 		fail "$name" "matched forbidden ERE '$pattern'" "$matches"

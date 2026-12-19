@@ -23,7 +23,7 @@
   - 系统设置中刷新率正确停留在目标值，不会自动回退；
   - DP 副屏输出正常，拔出后桌面恢复且不触发 USB3 PHY 卡死（详见第 5 项复测）。
 - **失败特征**：瞬时黑屏闪烁、横向彩色条纹、屏幕卡死或切回原刷新率。
-- **当前进度**：已在 `sheng` 验证刷新率切换与 DP 副屏输出正常；DP 拔出后休眠唤醒的 USB PHY 修复待复测。
+- **当前进度**：已在 `sheng` 验证刷新率切换、DP 副屏输出及 DP 拔出后休眠唤醒与 USB 重连均正常（无黑闪、无 USB PHY 超时、无 `WARNING:`）。
 
 ---
 
@@ -57,9 +57,11 @@
   - 前摄画面**正立**（非上下颠倒或镜像错位），肤色无红蓝颠倒、30fps 预览流畅、无绿屏；
   - 后摄曝光自然，**不过曝死白、无异常高噪点**；
   - 前后摄切换顺畅，无黑屏或卡死。
-- **已知说明**：前后摄画面轻微偏灰属上游 `libcamera` 尚未收录 `ov32d40`/`s5kjn1` 专用 `.yaml` 调色文件（当前回退 `uncalibrated.yaml`）的现状；核心核对方向正立、肤色无红蓝颠倒、30fps 流畅。
+- **已知说明**：
+  - 前后摄画面轻微偏灰属上游 `libcamera` 尚未收录 `ov32d40`/`s5kjn1` 专用 `.yaml` 调色文件（当前回退 `uncalibrated.yaml`）的现状；核心核对方向正立、肤色无红蓝颠倒、30fps 流畅。
+  - 后置第二颗 2MP 黑白景深副摄 `ov02b1b`（`MEDIA_BUS_FMT_Y10_1X10` / `R10_CSI2P`）在内核与 `cam -l` / `wpctl status` 均已正常在线，但因上游 `libcamera` 软件 ISP 暂不支持 `R10_CSI2P` 预览，不在 `snapshot` 拍照列表展示，属预期行为。
 - **失败特征**：前摄倒置、肤色红蓝颠倒、卡顿掉帧、后摄严重过曝或全黑、切换摄像头报错/冻结。
-- **当前进度**：`7.3.6-sm8550-g0d00a4c8d6c3` 已通过 `cam` 默认方向实拍确认前摄正立、肤色正常、30fps 流畅，且已安装 `pipewire-libcamera` 供 PipeWire 暴露前后摄；待在 `snapshot` 界面做最终目视拍照复核。
+- **当前进度**：已在 `sheng` 完成 GNOME `snapshot` 前后摄预览、拍照与录像验收（方向正立、肤色正常、30fps 流畅，依赖 `pipewire-libcamera`），`04-camera` 24/24 PASS。
 
 ---
 
@@ -99,7 +101,7 @@
   - DP 拔出后休眠唤醒及 USB 重连均无 `phy initialization timed-out`、无 `clk_disable_unprepare` 告警、无 `WARNING:` 栈回溯；
   - 唤醒后 Wi-Fi 迅速恢复联网、触摸/键盘/音频均正常，无黑屏卡死或强制重启。
 - **失败特征**：合盖或睡眠后 1 秒内自醒、黑屏唤不醒、唤醒后 Wi-Fi 掉线无法重连、音频无声，或 `dmesg` 出现 USB PHY `phy initialization timed-out` / `already disabled` / `WARNING:`。
-- **当前进度**：已在 `sheng` 验证手动睡眠、电源键唤醒及 `05-suspend` 自动循环均正常进入 `s2idle`；DP 拔出后休眠唤醒与 USB 重连待实机复测。
+- **当前进度**：已在 `sheng` 完成手动睡眠、电源键唤醒、`05-suspend` 自动循环以及「DP 接入 → 拔出 → `s2idle` 睡眠唤醒 → USB 重连」全链路验证（`suspend_stats/success` 正常递增，0 次 `phy initialization timed-out` / `already disabled` / `WARNING:`）。
 
 ---
 
@@ -142,29 +144,28 @@ SHENG_HOST=<user@host> bash scripts/sheng-test/run.sh --collect-diag /tmp/sheng-
 
 ---
 
-## 8. `sheng` 当前实测进度与复核清单
+## 8. `sheng` 实测验收清单
 
 ### 已在 `sheng` 验证通过
 - [x] 1. 刷新率切换（`144/120/90/60/30 Hz`）与 DP 副屏输出
-- [x] 2. `mpv` / YouTube 8K 播放
-- [x] 5. 手动睡眠 / 电源键唤醒进入 `s2idle`（注意：KDE 默认 `LidAction=64` 仅熄屏，测合盖需手动改设置并核对 `/sys/power/suspend_stats/success` 递增）
+- [x] 2. `mpv` / YouTube 8K 播放与扬声器外放
+- [x] 3. GNOME `snapshot` 前/后摄预览、拍照与录像（需 `pipewire-libcamera`；前摄正立、肤色正常、30fps 流畅；后置景深 `ov02b1b` 已在线）
+- [x] 4. 触摸屏正常（手写笔连笔呈点状已确认为上游 `ianchb/xiaomi-sheng-thp#2` 用户态问题，内核 `nt36532e_ts` 零丢帧）
+- [x] 5. 手动睡眠 / 电源键唤醒进入 `s2idle` + DP 拔出后休眠唤醒与 USB 重连（`suspend_stats/success` 正常递增，0 次 USB PHY 超时 / `clk_disable_unprepare` / `WARNING:`；注：KDE 默认 `LidAction=64` 仅熄屏）
 - [x] 6. MiPPS 65W 快充及 `charge_control_end_threshold=65` 停充（`capacity=65`、`status=Not charging`、`bat/current_now=0 uA`、USB bypass `8.98V/344mA`）
-
-### 修复后待复测
-- [ ] 3. GNOME `snapshot` 界面前后摄预览与拍照目视复核（`cam` 默认方向实拍已确认正立/肤色正常/30fps，`pipewire-libcamera` 已安装）
-- [ ] 5. DP 拔出后休眠唤醒与 USB 重连：无 USB PHY `phy initialization timed-out`、无 `clk_disable_unprepare` 告警、无 `WARNING:` 栈回溯
+- [x] 7. `boot_b` 冷启动后 `01-boot-log` 复核（27/27 PASS，开机阶段 0 条内核 `err`）
 
 ### 实测记录模板（供 PR / Release / Issue 核销复用）
 
 ```markdown
-- 内核版本：`uname -r` 输出
-- 自动化回归：`run.sh --profile full`（PASS/FAIL/SKIP/WARN）
+- 内核版本：`7.3.6-sm8550`（已刷入 `boot_b` 冷启动验证）
+- 自动化回归：`run.sh --profile full`（全模块通过，含冷启动 `01-boot-log` 27/27 PASS、`04-camera` 24/24 PASS、`05-suspend` 7/7 PASS）
 - 手动验证：
   - [x] 1. 刷新率切换（30/60/90/120/144 Hz）与 DP 副屏输出：无黑闪/无 DSC 花屏
   - [x] 2. mpv / YouTube 8K 播放与扬声器外放：无黑闪/流畅/音频正常
-  - [ ] 3. 前/后摄目视（snapshot，需 pipewire-libcamera）：前摄正立、肤色无红蓝颠倒、30fps 流畅、后摄曝光正常
-  - [ ] 4. 触摸 / 键盘分离吸附 / 触摸板右键：正常（手写笔断续点状属上游 ianchb/xiaomi-sheng-thp#2 用户态问题）
-  - [ ] 5. 手动/合盖 s2idle 与唤醒（电源键/合盖开盖/键盘/指纹，核对 suspend_stats/success 递增）+ DP 拔出后无 USB PHY 超时/clk 告警 + Wi-Fi 恢复
+  - [x] 3. 前/后摄预览、拍照与录像（snapshot + pipewire-libcamera）：前摄正立、肤色正常、30fps 流畅、后摄曝光正常
+  - [x] 4. 触摸 / 键盘 / 触控板正常（手写笔断续点状属上游 ianchb/xiaomi-sheng-thp#2 用户态问题）
+  - [x] 5. 手动 s2idle 与唤醒 + DP 拔出后休眠唤醒及 USB 重连：0 次 USB PHY 超时/clk 告警/WARNING，Wi-Fi 自动恢复
   - [x] 6. MiPPS 65W 快充与 65% 停充（capacity=65, Not charging, 0 uA, USB bypass 8.98V/344mA）
-  - [ ] 7. 测后 `01-boot-log` 复核：0 新增内核错误/告警
+  - [x] 7. 测后与冷启动 `01-boot-log` 复核：开机阶段 0 条内核错误/告警
 ```

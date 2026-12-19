@@ -90,7 +90,7 @@ jobs:
               ;;
           esac
           common=(build-essential flex bison bc libelf-dev libssl-dev libgmp-dev
-                  kmod cpio rsync dpkg-dev ccache zstd xz-utils libarchive-tools
+                  kmod cpio rsync dpkg-dev ccache zstd xz-utils
                   dwarves python3 git curl gnupg ca-certificates)
           sudo apt-get update -qq
           if [ "$n" -le 18 ]; then
@@ -159,8 +159,9 @@ jobs:
           LLVM_VERSION: ${{ inputs.llvm_version }}
         run: |
           set -euo pipefail
+          n="${LLVM_VERSION#-}"
           chmod +x scripts/release/build.sh
-          LLVM="-$LLVM_VERSION" scripts/release/build.sh
+          LLVM="-$n" scripts/release/build.sh
 
       - name: Verify artifacts
         env:
@@ -254,12 +255,18 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release ${TAG} already exists; uploading assets"
             gh release upload "$TAG" "${assets[@]}" --clobber
-            gh release edit "$TAG" --title "$title" --notes-file "$body"
+            edit_args=(--title "$title" --notes-file "$body")
             if [[ "$DRAFT" == "true" ]]; then
-              gh release edit "$TAG" --draft
-            elif [[ "$MAKE_LATEST" == "true" ]]; then
-              gh release edit "$TAG" --latest
+              edit_args+=(--draft=true)
+            else
+              edit_args+=(--draft=false)
+              if [[ "$MAKE_LATEST" == "true" ]]; then
+                edit_args+=(--latest=true)
+              else
+                edit_args+=(--latest=false)
+              fi
             fi
+            gh release edit "$TAG" "${edit_args[@]}"
           else
             args=(--target "$TARGET_SHA" --title "$title" --notes-file "$body")
             if [[ "$DRAFT" == "true" ]]; then

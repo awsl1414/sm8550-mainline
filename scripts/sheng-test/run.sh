@@ -53,22 +53,30 @@ Options:
 EOF
 }
 
+require_arg() {
+	if [ "$2" -lt 2 ]; then
+		printf 'ERROR: option %s requires an argument\n' "$1" >&2
+		usage >&2
+		exit 2
+	fi
+}
+
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 		--list) DO_LIST=1; shift ;;
-		--profile) PROFILE="${2:-}"; PROFILE_EXPLICIT=1; shift 2 ;;
-		--issue) ISSUE_FILTER="${2:-}"; shift 2 ;;
-		--modules) MODULES_FILTER="${2:-}"; shift 2 ;;
-		--tags) TAGS_FILTER="${2:-}"; shift 2 ;;
-		--skip-tags) SKIP_TAGS="${2:-}"; shift 2 ;;
-		-j|--jobs) JOBS="${2:-}"; shift 2 ;;
-		--cycles) SUSPEND_CYCLES="${2:-}"; shift 2 ;;
+		--profile) require_arg "$1" "$#"; PROFILE="$2"; PROFILE_EXPLICIT=1; shift 2 ;;
+		--issue) require_arg "$1" "$#"; ISSUE_FILTER="$2"; shift 2 ;;
+		--modules) require_arg "$1" "$#"; MODULES_FILTER="$2"; shift 2 ;;
+		--tags) require_arg "$1" "$#"; TAGS_FILTER="$2"; shift 2 ;;
+		--skip-tags) require_arg "$1" "$#"; SKIP_TAGS="$2"; shift 2 ;;
+		-j|--jobs) require_arg "$1" "$#"; JOBS="$2"; shift 2 ;;
+		--cycles) require_arg "$1" "$#"; SUSPEND_CYCLES="$2"; shift 2 ;;
 		--local) SHENG_TRANSPORT="local"; shift ;;
 		--fail-fast) FAIL_FAST=1; shift ;;
 		--dry-run) DRY_RUN=1; shift ;;
-		--report-json) REPORT_JSON="${2:-}"; shift 2 ;;
-		--diag-dir) DIAG_DIR="${2:-}"; shift 2 ;;
-		--collect-diag) COLLECT_DIAG_DIR="${2:-}"; shift 2 ;;
+		--report-json) require_arg "$1" "$#"; REPORT_JSON="$2"; shift 2 ;;
+		--diag-dir) require_arg "$1" "$#"; DIAG_DIR="$2"; shift 2 ;;
+		--collect-diag) require_arg "$1" "$#"; COLLECT_DIAG_DIR="$2"; shift 2 ;;
 		-h|--help) usage; exit 0 ;;
 		--) shift; POSITIONAL+=("$@"); break ;;
 		-*)
@@ -365,6 +373,7 @@ TOTAL_MS=$((RUN_END_MS - RUN_START_MS))
 if command -v python3 >/dev/null 2>&1; then
 	python3 - "$SUMMARY_FILE" "$RESULT_FILE" "$PROFILE" "$SHENG_TRANSPORT" "$TOTAL_MS" "$REPORT_JSON" <<'PY'
 import json
+import os
 import sys
 from collections import defaultdict
 
@@ -436,6 +445,9 @@ if report_path:
         "modules": summaries,
         "checks": checks,
     }
+    parent = os.path.dirname(report_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     with open(report_path, "w", encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)
         f.write("\n")

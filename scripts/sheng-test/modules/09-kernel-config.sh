@@ -29,14 +29,21 @@ thp="$(sheng_exec 'test -r /sys/kernel/mm/transparent_hugepage/enabled && cat /s
 if [ "$thp" = "__MISSING__" ]; then
 	fail "THP sysfs present" "/sys/kernel/mm/transparent_hugepage/enabled missing"
 else
-	check_matches_ere "THP state valid" "$thp" '\[(always|madvise|never)\]'
+	check_contains_fixed "THP mode = madvise" "$thp" "[madvise]"
 fi
 
 zswap="$(sheng_exec 'test -r /sys/module/zswap/parameters/enabled && cat /sys/module/zswap/parameters/enabled || echo __MISSING__' 2>/dev/null || true)"
 if [ "$zswap" = "__MISSING__" ]; then
-	skip "zswap parameter present" "/sys/module/zswap/parameters/enabled not exposed"
+	fail "zswap enabled parameter present" "/sys/module/zswap/parameters/enabled missing"
 else
-	check_matches_ere "zswap enabled parameter valid" "$zswap" '^[YN01]$'
+	check_matches_ere "zswap enabled = Y" "$zswap" '^[Y1]$'
+fi
+
+zswap_shrinker="$(sheng_exec 'test -r /sys/module/zswap/parameters/shrinker_enabled && cat /sys/module/zswap/parameters/shrinker_enabled || echo __MISSING__' 2>/dev/null || true)"
+if [ "$zswap_shrinker" = "__MISSING__" ]; then
+	fail "zswap shrinker_enabled parameter present" "/sys/module/zswap/parameters/shrinker_enabled missing"
+else
+	check_matches_ere "zswap shrinker_enabled = Y" "$zswap_shrinker" '^[Y1]$'
 fi
 
 gov="$(sheng_exec 'cat /sys/devices/system/cpu/cpuidle/current_governor 2>/dev/null || true' 2>/dev/null || true)"

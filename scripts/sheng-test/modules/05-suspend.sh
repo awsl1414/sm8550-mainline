@@ -25,11 +25,6 @@ module_init
 mem="$(sheng_exec 'cat /sys/power/mem_sleep' 2>/dev/null || true)"
 check_contains_fixed "s2idle selected by default" "$mem" "[s2idle]"
 
-if sheng_profile_is "readonly"; then
-	skip "s2idle sleep cycles" "skipped in readonly profile"
-	module_done
-fi
-
 if [ -n "${SHENG_SUSPEND_CYCLES:-}" ]; then
 	cycles="$SHENG_SUSPEND_CYCLES"
 elif sheng_profile_is "stress"; then
@@ -38,6 +33,18 @@ else
 	cycles=1
 fi
 sleep_s="${SHENG_SUSPEND_SECONDS:-4}"
+case "$cycles" in
+	''|*[!0-9]*|0)
+		fail "suspend cycles valid" "SHENG_SUSPEND_CYCLES must be a positive integer (got '${cycles}')"
+		module_done
+		;;
+esac
+case "$sleep_s" in
+	''|*[!0-9]*|0)
+		fail "suspend duration valid" "SHENG_SUSPEND_SECONDS must be a positive integer (got '${sleep_s}')"
+		module_done
+		;;
+esac
 max_elapsed=$((sleep_s + 6))
 
 for cycle in $(seq 1 "$cycles"); do
@@ -94,6 +101,9 @@ fi
 	check_absent_ere "cycle ${cycle}/${cycles} no HS-PHY L2 error" "$kdelta" "HS-PHY not in L2"
 	check_absent_ere "cycle ${cycle}/${cycles} no touch fw reset" "$kdelta" "Recover for fw reset"
 	check_absent_ere "cycle ${cycle}/${cycles} no wcd938x error" "$kdelta" "wcd938x.*(error|fail|ramp error)"
+	check_absent_ere "cycle ${cycle}/${cycles} no USB PHY init timeout" "$kdelta" "phy initialization timed-out"
+	check_absent_ere "cycle ${cycle}/${cycles} no clk double disable" "$kdelta" "already disabled|already unprepared"
+	check_absent_ere "cycle ${cycle}/${cycles} no kernel WARNING" "$kdelta" "WARNING: .* at "
 done
 
 module_done

@@ -19,6 +19,7 @@
   从仓库根目录执行：默认无后缀工具链用 `scripts/release/build.sh`（`LLVM=1`），带版本号后缀工具链用 `LLVM=-23 scripts/release/build.sh`。
   必需依赖：
   - GNU `make` >= 4.0、`flex`、`bison`、`bc`、OpenSSL/libelf/gmp 开发头文件
+  - `kmod`、`cpio`、`rsync`、`zstd`、`xz-utils`
   - `clang`、`ld.lld`、`llvm-ar`、`llvm-strip`
   - `dwarves`（`pahole`，用于 `DEBUG_INFO_BTF` / `DEBUG_INFO_BTF_MODULES`）
   - `dpkg-deb`（必需，直接通过 `dpkg-deb --build --root-owner-group` 打包 `.deb`，不再保留非 Linux 回退逻辑）
