@@ -308,6 +308,8 @@ struct qcom_pcie {
 	struct gpio_desc *reset;
 	int global_irq;
 	bool use_pm_opp;
+	bool skip_pwrctrl_off_forced;
+	bool saved_skip_pwrctrl_off;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -2382,6 +2384,7 @@ err_pm_runtime_put:
 }
 
 struct qcom_pcie_downstream_state {
+	bool seen_endpoint;
 	bool d3hot;
 	bool wakeup_enabled;
 };
@@ -2390,22 +2393,25 @@ static int qcom_pcie_check_downstream_d3hot(struct pci_dev *dev, void *data)
 {
 	struct qcom_pcie_downstream_state *state = data;
 
-	if (!dev->dev.driver && !pci_is_enabled(dev))
-		return 0;
-
 	/*
-	 * Do not power down the link if a downstream function is allowed to
-	 * wake the system: WAKE# routing is board-specific and may rely on
-	 * the link/controller staying powered.
+	 * Do not power down the link if the root port or any downstream
+	 * function is allowed to wake the system: WAKE# routing is
+	 * board-specific and may rely on the link/controller staying powered.
 	 */
 	if (device_may_wakeup(&dev->dev)) {
 		state->wakeup_enabled = true;
-		return 0;
+		return 1;
 	}
 
+	if (!dev->dev.driver && !pci_is_enabled(dev))
+		return 0;
+
 	/* Bridges may legitimately stay in D0; only endpoints must be down. */
-	if (!pci_is_bridge(dev) && dev->current_state != PCI_D3hot)
-		state->d3hot = false;
+	if (!pci_is_bridge(dev)) {
+		state->seen_endpoint = true;
+		if (dev->current_state != PCI_D3hot)
+			state->d3hot = false;
+	}
 
 	return 0;
 }
@@ -2425,25 +2431,53 @@ static bool qcom_pcie_downstream_d3hot(struct dw_pcie *pci)
 		return false;
 	}
 
-	return state.d3hot;
+	return state.seen_endpoint && state.d3hot;
 }
 
 /*
- * Stop the link and run the host deinit path for boards without a platform
- * power state on the root port.  pwrctrl devices were not created while the
- * host was suspended, so skip that part of qcom_pcie_host_deinit().
+ * Broadcast PME_Turn_Off, stop the link, and run host deinit for boards
+ * without a platform power state on the root port.  Downstream power stays
+ * managed by pwrctrl/endpoint drivers, so suppress pwrctrl power-off here and
+ * keep skip_pwrctrl_off set until qcom_pcie_resume_noirq() finishes host_init()
+ * symmetrically.
  */
 static void qcom_pcie_stop_link_and_deinit(struct qcom_pcie *pcie)
 {
-	dw_pcie_stop_link(pcie->pci);
-	if (pcie->pci->pp.ops->deinit)
-		pcie->pci->pp.ops->deinit(&pcie->pci->pp);
+	struct dw_pcie *pci = pcie->pci;
+	u32 val;
+	int ret;
+
+	if (dw_pcie_link_up(pci) && pci->pp.ops->pme_turn_off) {
+		pci->pp.ops->pme_turn_off(&pci->pp);
+		if (pci->pp.skip_l23_ready) {
+			mdelay(PCIE_PME_TO_L2_TIMEOUT_US / 1000);
+		} else {
+			ret = read_poll_timeout(dw_pcie_get_ltssm, val,
+						val == DW_PCIE_LTSSM_L2_IDLE ||
+						val <= DW_PCIE_LTSSM_DETECT_WAIT,
+						PCIE_PME_TO_L2_TIMEOUT_US / 10,
+						PCIE_PME_TO_L2_TIMEOUT_US,
+						false, pci);
+			if (ret)
+				dev_warn(pci->dev,
+					 "Timeout waiting for L2 entry! LTSSM: 0x%x\n",
+					 val);
+		}
+		udelay(1);
+	}
+
+	pcie->saved_skip_pwrctrl_off = pci->pp.skip_pwrctrl_off;
+	pcie->skip_pwrctrl_off_forced = true;
+	pci->pp.skip_pwrctrl_off = true;
+
+	dw_pcie_stop_link(pci);
+	if (pci->pp.ops->deinit)
+		pci->pp.ops->deinit(&pci->pp);
 }
 
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
-	bool stopped_here = false;
 	int ret = 0;
 
 	pcie = dev_get_drvdata(dev);
@@ -2459,22 +2493,12 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	 * left in D0, which is what happens on boards where the root port has
 	 * no platform power state: the controller, its PHY and clocks, and the
 	 * attached endpoint then stay powered through suspend-to-idle.  If all
-	 * downstream devices have reached D3hot, stop the link and release the
-	 * controller anyway.  Wakeup is out of band (WAKE# GPIO), so genpd can
-	 * power the domain down.
+	 * downstream endpoints have reached D3hot and none require wakeup,
+	 * stop the link and release the controller anyway.
 	 */
 	if (!pcie->pci->suspended && qcom_pcie_downstream_d3hot(pcie->pci)) {
-		/*
-		 * For boards without a platform power state on the root port:
-		 * assert PERST, stop the link, power off the PHY and deinit the
-		 * controller.  pwrctrl devices are not touched because
-		 * host_init() does not create them while suspended; this runs
-		 * before dw_pcie_host_deinit() would.
-		 */
-		device_set_out_band_wakeup(dev);
 		qcom_pcie_stop_link_and_deinit(pcie);
 		pcie->pci->suspended = true;
-		stopped_here = true;
 	}
 
 	if (pcie->pci->suspended) {
@@ -2501,13 +2525,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
 
-		/*
-		 * When we stopped the link ourselves the controller is already
-		 * in the suspended state, so resume_noirq() will restore it;
-		 * do not abort the suspend on an ICC error.  Otherwise keep
-		 * propagating the first error to PM core.
-		 */
-		ret = stopped_here ? 0 : (mem_ret ? mem_ret : cpu_ret);
+		ret = mem_ret ? mem_ret : cpu_ret;
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path
@@ -2577,6 +2595,10 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 		 * endpoint is connected to the PCIe link.
 		 */
 		ret = dw_pcie_resume_noirq(pcie->pci);
+		if (pcie->skip_pwrctrl_off_forced) {
+			pcie->pci->pp.skip_pwrctrl_off = pcie->saved_skip_pwrctrl_off;
+			pcie->skip_pwrctrl_off_forced = false;
+		}
 		if (ret && ret != -ENODEV && ret != -EIO)
 			goto disable_icc_mem;
 	} else {
