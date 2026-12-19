@@ -191,6 +191,16 @@ test_camera_guards() {
 
 	run_cam_mock() {
 		local cam_mode="$1" fmt_line="$2" gain_min="$3" gain_max="$4"
+		local vblank_min="${5:-206}" vblank_val="${6:-206}"
+		local hblank_min="${7:-6681}" hblank_val="${8:-6681}"
+		local hblank_line="            horizontal_blanking 0x009e0902 (int)    : min=$hblank_min max=$hblank_min step=1 default=$hblank_min value=$hblank_val"
+		local vblank_line="              vertical_blanking 0x009e0901 (int)    : min=$vblank_min max=126174 step=2 default=$vblank_min value=$vblank_val"
+		if [ "$vblank_min" = "omit" ]; then
+			vblank_line=""
+		fi
+		if [ "$hblank_min" = "omit" ]; then
+			hblank_line=""
+		fi
 		cat > "$mock" <<EOF
 #!/usr/bin/env bash
 set -u
@@ -224,6 +234,8 @@ CAMS
 		cat <<CTRLS
                 horizontal_flip 0x00980914 (bool)   : default=0 value=0
                   vertical_flip 0x00980915 (bool)   : default=0 value=0
+${vblank_line}
+${hblank_line}
                   analogue_gain 0x009e0903 (int)    : min=$gain_min max=$gain_max step=1 default=6 value=6
 CTRLS
 		;;
@@ -279,6 +291,25 @@ EOF
 	out="$(run_cam_mock ok "unparseable output" 1 64)" && rc=0 || rc=$?
 	assert_eq "04-camera fails unparseable subdev fmt" "$rc" "1"
 	assert_contains "04-camera reports unresolved mode" "$out" "FAIL s5kjn1 active mode resolved"
+
+	out="$(run_cam_mock ok "Width/Height      : 4080/3060" 1 64 206 206 6681 6681)" && rc=0 || rc=$?
+	assert_eq "04-camera passes non-negative ov32d40 blanking" "$rc" "0"
+	assert_contains "04-camera verifies ov32d40 hblank min >= 0" "$out" "PASS ov32d40 horizontal_blanking min"
+	assert_contains "04-camera verifies ov32d40 hblank value >= 0" "$out" "PASS ov32d40 horizontal_blanking value"
+	assert_contains "04-camera verifies ov32d40 vblank min >= 0" "$out" "PASS ov32d40 vertical_blanking min"
+	assert_contains "04-camera verifies ov32d40 vblank value >= 0" "$out" "PASS ov32d40 vertical_blanking value"
+
+	out="$(run_cam_mock ok "Width/Height      : 4080/3060" 1 64 -2345 -2345 -2608 -2608)" && rc=0 || rc=$?
+	assert_eq "04-camera fails negative ov32d40 blanking" "$rc" "1"
+	assert_contains "04-camera catches negative ov32d40 hblank min" "$out" "FAIL ov32d40 horizontal_blanking min: got -2608, want >= 0"
+	assert_contains "04-camera catches negative ov32d40 hblank value" "$out" "FAIL ov32d40 horizontal_blanking value: got -2608, want >= 0"
+	assert_contains "04-camera catches negative ov32d40 vblank min" "$out" "FAIL ov32d40 vertical_blanking min: got -2345, want >= 0"
+	assert_contains "04-camera catches negative ov32d40 vblank value" "$out" "FAIL ov32d40 vertical_blanking value: got -2345, want >= 0"
+
+	out="$(run_cam_mock ok "Width/Height      : 4080/3060" 1 64 omit omit omit omit)" && rc=0 || rc=$?
+	assert_eq "04-camera fails missing ov32d40 blanking controls" "$rc" "1"
+	assert_contains "04-camera reports missing ov32d40 hblank" "$out" "FAIL ov32d40 horizontal_blanking control present"
+	assert_contains "04-camera reports missing ov32d40 vblank" "$out" "FAIL ov32d40 vertical_blanking control present"
 }
 
 # 5. 06-video.sh dynamically discovers video4/video5 (not hardcoded video0/video1).

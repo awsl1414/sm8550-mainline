@@ -102,6 +102,20 @@ for model in ov32d40 s5kjn1; do
 	check_contains_fixed "$model hflip control" "$ctrls" "horizontal_flip"
 	check_contains_fixed "$model vflip control" "$ctrls" "vertical_flip"
 
+	if [ "$model" = "ov32d40" ]; then
+		for ctrl in horizontal_blanking vertical_blanking; do
+			ctrl_line="$(printf '%s\n' "$ctrls" | grep -E "^[[:space:]]*${ctrl}[[:space:]]" | head -n1 || true)"
+			if [ -z "$ctrl_line" ]; then
+				fail "ov32d40 ${ctrl} control present" "missing ${ctrl} in v4l2-ctl --list-ctrls" "$ctrls"
+				continue
+			fi
+			ctrl_min="$(printf '%s\n' "$ctrl_line" | sed -n 's/.*min=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')"
+			ctrl_val="$(printf '%s\n' "$ctrl_line" | sed -n 's/.*value=\(-\{0,1\}[0-9][0-9]*\).*/\1/p')"
+			check_ge "ov32d40 ${ctrl} min" "${ctrl_min:-}" 0 "$ctrl_line"
+			check_ge "ov32d40 ${ctrl} value" "${ctrl_val:-}" 0 "$ctrl_line"
+		done
+	fi
+
 	# Issue #2 regression guard: s5kjn1-sheng.c exposes analogue_gain in
 	# real gain units (min=1), with max=16 for full-res 8160x6120 and max=64
 	# for the binned modes (4080x3060, 4080x2296, 3840x2160) instead of raw
