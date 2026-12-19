@@ -206,12 +206,18 @@ static u8 hid_touchpad_descriptor[] = {
 	0x35, 0x00,        //   Physical Minimum (0)
 	0x45, 0x01,        //   Physical Maximum (1)
 	0x75, 0x01,        //   Report Size (1)
-	0x95, 0x02,        //   Report Count (2)
+	/*
+	 * A single clickpad button: the Win8 PTP class maps every button
+	 * usage to BTN_LEFT, so advertising two buttons makes the kernel
+	 * report BTN_LEFT without BTN_RIGHT and libinput flags the missing
+	 * right button.  One button marks the device as a clickpad and
+	 * libinput handles the right button in software.
+	 */
+	0x95, 0x01,        //   Report Count (1)
 	0x05, 0x09,        //   Usage Page (Button)
 	0x09, 0x01,        //   Usage (0x01)
-	0x09, 0x02,        //   Usage (0x02)
 	0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
-	0x95, 0x06,        //   Report Count (6)
+	0x95, 0x07,        //   Report Count (7)
 	0x81, 0x01,        //   Input (Const,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
 	0x05, 0x0D,        //   Usage Page (Digitizer)
 	0x09, 0x22,        //   Usage (Finger)
