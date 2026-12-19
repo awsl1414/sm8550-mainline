@@ -23,6 +23,7 @@ scripts/sheng-test/
 ├── tests/
 │   └── run-unit-tests.sh  # 离线 mock 单元测试（不依赖真机或网络）
 ├── run.sh                 # 唯一主调度 CLI（并发只读 + 串行独占、profile/issue 过滤、JSON 报告）
+├── MANUAL-TEST.md         # 人工目视、物理交互与真机充电器手动验证指南
 └── README.md
 ```
 
