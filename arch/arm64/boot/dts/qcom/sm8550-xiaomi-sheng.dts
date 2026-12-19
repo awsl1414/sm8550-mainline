@@ -75,8 +75,12 @@
 	};
 
 	chosen {
-		/* Required for libcamera to allocate buffers when udmabuf is used. */
-		bootargs = "udmabuf.size_limit_mb=256";
+		/*
+		 * udmabuf is required for libcamera buffer allocation.  Force
+		 * suspend-to-idle: PSCI SYSTEM_SUSPEND (deep) returns
+		 * immediately on this firmware, while s2idle is reliable.
+		 */
+		bootargs = "udmabuf.size_limit_mb=256 mem_sleep_default=s2idle";
 	};
 
 	fingerprint_fpc {
@@ -1103,7 +1107,7 @@
 		clocks = <&camcc CAM_CC_MCLK4_CLK>;
 
 		orientation = <0>;
-		rotation = <0>;
+		rotation = <180>;
 
 		vddio-supply = <&vreg_l5m_1p8>;
 		dvdd-supply = <&vreg_l1m_1p2>;
