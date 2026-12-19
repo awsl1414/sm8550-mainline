@@ -4310,8 +4310,10 @@ static void qmp_combo_switch_mode(struct qmp_combo *qmp,
 	qmp->qmpphy_mode = new_mode;
 
 	if (qmp->init_count) {
-		if (qmp->usb_init_count)
+		if (qmp->usb_init_count) {
 			qmp_combo_usb_power_off(qmp->usb_phy);
+			qmp->usb_init_count--;
+		}
 
 		if (qmp->dp_init_count)
 			writel(DP_PHY_PD_CTL_PSR_PWRDN,
@@ -4321,11 +4323,6 @@ static void qmp_combo_switch_mode(struct qmp_combo *qmp,
 
 		/* Now everything's powered down, power up the right PHYs */
 		qmp_combo_com_init(qmp, true);
-
-		if (new_mode == QMPPHY_MODE_DP_ONLY) {
-			if (qmp->usb_init_count)
-				qmp->usb_init_count--;
-		}
 
 		if (new_mode == QMPPHY_MODE_USB3DP || new_mode == QMPPHY_MODE_USB3_ONLY) {
 			if (!qmp_combo_usb_power_on(qmp->usb_phy) && !qmp->usb_init_count)

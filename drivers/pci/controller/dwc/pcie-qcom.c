@@ -2459,6 +2459,7 @@ static void qcom_pcie_stop_link_and_deinit(struct qcom_pcie *pcie)
 static int qcom_pcie_suspend_noirq(struct device *dev)
 {
 	struct qcom_pcie *pcie;
+	bool stopped_here = false;
 	int ret = 0;
 
 	pcie = dev_get_drvdata(dev);
@@ -2480,6 +2481,7 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!pcie->pci->suspended && qcom_pcie_downstream_d3hot(pcie->pci)) {
 		qcom_pcie_stop_link_and_deinit(pcie);
 		pcie->pci->suspended = true;
+		stopped_here = true;
 	}
 
 	if (pcie->pci->suspended) {
@@ -2506,7 +2508,13 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
 
-		ret = mem_ret ? mem_ret : cpu_ret;
+		/*
+		 * On the self-stopped path the link is already down and
+		 * skip_pwrctrl_off_forced is armed for resume_noirq() to
+		 * restore; returning an ICC error here would make PM core
+		 * skip resume_noirq() and leave both stuck.
+		 */
+		ret = stopped_here ? 0 : (mem_ret ? mem_ret : cpu_ret);
 	} else {
 		/*
 		 * Set minimum bandwidth required to keep data path
