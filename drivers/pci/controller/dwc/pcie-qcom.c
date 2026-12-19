@@ -2435,36 +2435,17 @@ static bool qcom_pcie_downstream_d3hot(struct dw_pcie *pci)
 }
 
 /*
- * Broadcast PME_Turn_Off, stop the link, and run host deinit for boards
- * without a platform power state on the root port.  Downstream power stays
- * managed by pwrctrl/endpoint drivers, so suppress pwrctrl power-off here and
- * keep skip_pwrctrl_off set until qcom_pcie_resume_noirq() finishes host_init()
- * symmetrically.
+ * Stop the link and run host deinit for boards without a platform power state
+ * on the root port.  Downstream endpoints such as WCN7850 are already in
+ * D3hot/L1_IDLE here and do not transition to L2 on PME_Turn_Off, so stop the
+ * link directly instead of broadcasting PME_Turn_Off and polling L2.
+ * Downstream power stays managed by pwrctrl/endpoint drivers, so suppress
+ * pwrctrl power-off here and keep skip_pwrctrl_off set until
+ * qcom_pcie_resume_noirq() finishes host_init() symmetrically.
  */
 static void qcom_pcie_stop_link_and_deinit(struct qcom_pcie *pcie)
 {
 	struct dw_pcie *pci = pcie->pci;
-	u32 val;
-	int ret;
-
-	if (dw_pcie_link_up(pci) && pci->pp.ops->pme_turn_off) {
-		pci->pp.ops->pme_turn_off(&pci->pp);
-		if (pci->pp.skip_l23_ready) {
-			mdelay(PCIE_PME_TO_L2_TIMEOUT_US / 1000);
-		} else {
-			ret = read_poll_timeout(dw_pcie_get_ltssm, val,
-						val == DW_PCIE_LTSSM_L2_IDLE ||
-						val <= DW_PCIE_LTSSM_DETECT_WAIT,
-						PCIE_PME_TO_L2_TIMEOUT_US / 10,
-						PCIE_PME_TO_L2_TIMEOUT_US,
-						false, pci);
-			if (ret)
-				dev_warn(pci->dev,
-					 "Timeout waiting for L2 entry! LTSSM: 0x%x\n",
-					 val);
-		}
-		udelay(1);
-	}
 
 	pcie->saved_skip_pwrctrl_off = pci->pp.skip_pwrctrl_off;
 	pcie->skip_pwrctrl_off_forced = true;
