@@ -433,11 +433,11 @@ struct qcom_battmgr {
 	u32 request_opcode;
 	int request_property;
 	bool request_pending;
-	bool request_stale_seen;
 	unsigned int service_generation;
 	struct {
 		u32 opcode;
 		int property;
+		unsigned int count;
 	} stale_requests[BATTMGR_MAX_STALE_REQUESTS];
 	unsigned int stale_request_count;
 
@@ -497,8 +497,11 @@ static void qcom_battmgr_add_stale_locked(struct qcom_battmgr *battmgr,
 
 	for (i = 0; i < battmgr->stale_request_count; i++) {
 		if (battmgr->stale_requests[i].opcode == opcode &&
-		    battmgr->stale_requests[i].property == property)
+		    battmgr->stale_requests[i].property == property) {
+			if (battmgr->stale_requests[i].count < UINT_MAX)
+				battmgr->stale_requests[i].count++;
 			return;
+		}
 	}
 
 	if (battmgr->stale_request_count == BATTMGR_MAX_STALE_REQUESTS) {
@@ -511,6 +514,7 @@ static void qcom_battmgr_add_stale_locked(struct qcom_battmgr *battmgr,
 
 	battmgr->stale_requests[battmgr->stale_request_count].opcode = opcode;
 	battmgr->stale_requests[battmgr->stale_request_count].property = property;
+	battmgr->stale_requests[battmgr->stale_request_count].count = 1;
 	battmgr->stale_request_count++;
 }
 
@@ -522,9 +526,11 @@ static bool qcom_battmgr_take_stale_locked(struct qcom_battmgr *battmgr,
 	for (i = 0; i < battmgr->stale_request_count; i++) {
 		if (battmgr->stale_requests[i].opcode == opcode &&
 		    battmgr->stale_requests[i].property == property) {
-			battmgr->stale_requests[i] =
-				battmgr->stale_requests[battmgr->stale_request_count - 1];
-			battmgr->stale_request_count--;
+			if (--battmgr->stale_requests[i].count == 0) {
+				battmgr->stale_requests[i] =
+					battmgr->stale_requests[battmgr->stale_request_count - 1];
+				battmgr->stale_request_count--;
+			}
 			return true;
 		}
 	}
@@ -542,7 +548,6 @@ static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, siz
 {
 	const struct pmic_glink_hdr *hdr = data;
 	unsigned int opcode = le32_to_cpu(hdr->opcode);
-	bool add_stale;
 	int ret;
 
 	lockdep_assert_held(&battmgr->lock);
@@ -559,7 +564,6 @@ static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, siz
 		battmgr->request_opcode = opcode;
 		battmgr->request_property = property;
 		battmgr->request_pending = true;
-		battmgr->request_stale_seen = false;
 	}
 
 	ret = pmic_glink_send(battmgr->client, data, len);
@@ -568,12 +572,11 @@ static int qcom_battmgr_do_request(struct qcom_battmgr *battmgr, void *data, siz
 
 	guard(spinlock_irqsave)(&battmgr->response_lock);
 	if (battmgr->request_pending) {
-		add_stale = !ret && !battmgr->request_stale_seen;
 		battmgr->request_pending = false;
-		if (add_stale)
+		if (!ret) {
 			qcom_battmgr_add_stale_locked(battmgr, opcode, property);
-		if (!ret)
 			ret = -ETIMEDOUT;
+		}
 		return ret;
 	}
 
@@ -893,7 +896,8 @@ static int qcom_battmgr_xiaomi_get_capacity(struct qcom_battmgr *battmgr, unsign
 
 	ret = qcom_battmgr_xiaomi_get_fg_capacity(battmgr, capacity);
 	if (!ret) {
-		battmgr->status.percent = *capacity;
+		scoped_guard(spinlock_irqsave, &battmgr->response_lock)
+			battmgr->status.percent = *capacity;
 		return 0;
 	}
 
@@ -902,7 +906,8 @@ static int qcom_battmgr_xiaomi_get_capacity(struct qcom_battmgr *battmgr, unsign
 	if (ret)
 		return ret;
 
-	*capacity = battmgr->status.percent;
+	scoped_guard(spinlock_irqsave, &battmgr->response_lock)
+		*capacity = battmgr->status.percent;
 	return *capacity <= 100 ? 0 : -ENODATA;
 }
 
@@ -3054,10 +3059,6 @@ static void qcom_battmgr_callback(const void *data, size_t len, void *priv)
 
 	spin_lock_irqsave(&battmgr->response_lock, flags);
 	if (qcom_battmgr_take_stale_locked(battmgr, opcode, property)) {
-		if (battmgr->request_pending &&
-		    battmgr->request_opcode == opcode &&
-		    battmgr->request_property == property)
-			battmgr->request_stale_seen = true;
 		retry_charge_ctrl = battmgr->xiaomi_charge_ctrl &&
 				    qcom_battmgr_is_inhibit_read(opcode, property);
 		spin_unlock_irqrestore(&battmgr->response_lock, flags);
