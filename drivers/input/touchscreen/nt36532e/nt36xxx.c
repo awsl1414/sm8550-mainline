@@ -1353,9 +1353,8 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 
 	mutex_lock(&ts->lock);
 
-	if (!READ_ONCE(ts->driver_ready)) {
+	if (!READ_ONCE(ts->driver_ready))
 		goto XFER_ERROR;
-	}
 
 	if (ts->dev_pm_suspend) {
 		ret = wait_for_completion_timeout(&ts->dev_pm_suspend_completion, msecs_to_jiffies(500));
@@ -1560,6 +1559,21 @@ static void nvt_resume_work(struct work_struct *work)
 {
 	struct nvt_ts_data *ts_core = container_of(work, struct nvt_ts_data, resume_work);
 	nvt_ts_resume(&ts_core->client->dev);
+}
+
+static void nvt_remove_panel_follower(struct nvt_ts_data *ts)
+{
+#if defined(CONFIG_DRM_PANEL)
+	/*
+	 * Removing the follower may invoke the panel callbacks -> nvt_ts_suspend,
+	 * so detach while ts, its locks and workqueue are still alive. A devm
+	 * action would run after ts is freed and dereference NULL.
+	 */
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
+	}
+#endif
 }
 
 /*******************************************************
@@ -1814,6 +1828,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	return 0;
 
 err_create_thp_proc:
+	nvt_remove_panel_follower(ts);
 	if (ts->thp_status_proc)
 		proc_remove(ts->thp_status_proc);
 	if (ts->thp_stylus_proc)
@@ -1824,8 +1839,20 @@ err_create_thp_proc:
 		proc_remove(ts->thp_raw_proc);
 	power_supply_unreg_notifier(&ts->power_supply_notifier);
 	ts->power_supply_registered = false;
-	cancel_work_sync(&ts->power_supply_work);
 err_register_power_supply_notifier:
+	nvt_remove_panel_follower(ts);
+#if BOOT_UPDATE_FIRMWARE
+	/*
+	 * Boot_Update_Firmware() calls nvt_power_supply_restore(), which takes
+	 * power_supply_lock and queues onto event_wq.
+	 */
+	if (nvt_fwu_wq) {
+		cancel_delayed_work_sync(&ts->nvt_fwu_work);
+		destroy_workqueue(nvt_fwu_wq);
+		nvt_fwu_wq = NULL;
+	}
+#endif
+	cancel_work_sync(&ts->power_supply_work);
 	mutex_destroy(&ts->power_supply_lock);
 	destroy_workqueue(ts->event_wq);
 	ts->event_wq = NULL;
@@ -1839,16 +1866,12 @@ err_alloc_work_thread_failed:
 	}
 err_create_nvt_fwu_wq_failed:
 #endif
+	nvt_remove_panel_follower(ts);
 	free_irq(client->irq, ts);
 err_int_request_failed:
 err_panelwait_failed:
-#if defined(CONFIG_DRM_PANEL)
-	if (ts->panel_follower_registered) {
-		drm_panel_remove_follower(&ts->panel_follower);
-		ts->panel_follower_registered = false;
-	}
-#endif
 err_chipvertrim_failed:
+	nvt_remove_panel_follower(ts);
 	vfree(ts->thp_stream_buf);
 	ts->thp_stream_buf = NULL;
 	kfree(ts->thp_frame);
@@ -1888,17 +1911,7 @@ static void nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
 
-#if defined(CONFIG_DRM_PANEL)
-	/*
-	 * Removing the follower may invoke the panel callbacks -> nvt_ts_suspend,
-	 * so detach while ts, its locks and workqueue are still alive. A devm
-	 * action would run after ts is freed and dereference NULL.
-	 */
-	if (ts->panel_follower_registered) {
-		drm_panel_remove_follower(&ts->panel_follower);
-		ts->panel_follower_registered = false;
-	}
-#endif
+	nvt_remove_panel_follower(ts);
 
 	bTouchIsAwake = 0;
 	nvt_ts_rails_set(ts, false);
@@ -1912,12 +1925,6 @@ static void nvt_ts_remove(struct spi_device *client)
 		power_supply_unreg_notifier(&ts->power_supply_notifier);
 		ts->power_supply_registered = false;
 	}
-	cancel_work_sync(&ts->power_supply_work);
-	mutex_destroy(&ts->power_supply_lock);
-
-	destroy_workqueue(ts->event_wq);
-	ts->event_wq = NULL;
-
 #if BOOT_UPDATE_FIRMWARE
 	if (nvt_fwu_wq) {
 		cancel_delayed_work_sync(&ts->nvt_fwu_work);
@@ -1925,6 +1932,11 @@ static void nvt_ts_remove(struct spi_device *client)
 		nvt_fwu_wq = NULL;
 	}
 #endif
+	cancel_work_sync(&ts->power_supply_work);
+	mutex_destroy(&ts->power_supply_lock);
+
+	destroy_workqueue(ts->event_wq);
+	ts->event_wq = NULL;
 
 	nvt_irq_enable(false);
 	free_irq(client->irq, ts);
@@ -1964,12 +1976,7 @@ static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
 
-#if defined(CONFIG_DRM_PANEL)
-	if (ts->panel_follower_registered) {
-		drm_panel_remove_follower(&ts->panel_follower);
-		ts->panel_follower_registered = false;
-	}
-#endif
+	nvt_remove_panel_follower(ts);
 
 	nvt_irq_enable(false);
 	nvt_ts_rails_set(ts, false);
@@ -1977,11 +1984,6 @@ static void nvt_ts_shutdown(struct spi_device *client)
 		power_supply_unreg_notifier(&ts->power_supply_notifier);
 		ts->power_supply_registered = false;
 	}
-	cancel_work_sync(&ts->power_supply_work);
-
-	destroy_workqueue(ts->event_wq);
-	ts->event_wq = NULL;
-
 #if BOOT_UPDATE_FIRMWARE
 	if (nvt_fwu_wq) {
 		cancel_delayed_work_sync(&ts->nvt_fwu_work);
@@ -1989,6 +1991,10 @@ static void nvt_ts_shutdown(struct spi_device *client)
 		nvt_fwu_wq = NULL;
 	}
 #endif
+	cancel_work_sync(&ts->power_supply_work);
+
+	destroy_workqueue(ts->event_wq);
+	ts->event_wq = NULL;
 }
 
 /*
@@ -2122,9 +2128,10 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	/*
 	 * Please make sure display reset(RESX) sequence and mipi dsi cmds sent
-	 * before this.  The controller reports RESET_STATE_INIT (0xA0) after
-	 * the download and only leaves it once the idle/doze commands below
-	 * are sent, so waiting for RESET_STATE_REK here only times out.
+	 * before this.  nvt_update_firmware() already checks RESET_STATE_INIT
+	 * internally; the controller stays in RESET_STATE_INIT (0xA0) until
+	 * the idle/doze commands below are acknowledged, so waiting for
+	 * RESET_STATE_REK here only times out.
 	 */
 	if (nvt_update_firmware(ts->fw_name))
 		NVT_ERR("download firmware failed, ignore check fw state\n");
@@ -2140,10 +2147,12 @@ static int32_t nvt_ts_resume(struct device *dev)
 	}
 
 	//enable idle baseline update
-	nvt_set_custom_cmd(0x19, 0x00);
+	if (nvt_set_custom_cmd(0x19, 0x00))
+		NVT_ERR("enable idle baseline update failed\n");
 	nvt_set_doze_delay(120);
 	//enter doze mode
-	nvt_set_custom_cmd(0x01, 0x02);
+	if (nvt_set_custom_cmd(0x01, 0x02))
+		NVT_ERR("enter doze mode failed\n");
 	nvt_thp_restore_stylus();
 
 	mutex_unlock(&ts->lock);
@@ -2187,6 +2196,9 @@ static int panel_disabling(struct drm_panel_follower *follower)
 
 	ts->panel_on = false;
 
+	if (!READ_ONCE(ts->driver_ready))
+		return 0;
+
 	if (ts->event_wq)
 		flush_workqueue(ts->event_wq);
 	return nvt_ts_suspend(&ts->client->dev);
@@ -2197,6 +2209,9 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
 
 	ts->panel_on = false;
+
+	if (!READ_ONCE(ts->driver_ready))
+		return 0;
 
 	/*
 	 * Normally panel_disabling() has already suspended the touchscreen; this
@@ -2222,7 +2237,7 @@ static const struct spi_device_id nvt_ts_id[] = {
 MODULE_DEVICE_TABLE(spi, nvt_ts_id);
 
 #ifdef CONFIG_OF
-static struct of_device_id nvt_match_table[] = {
+static const struct of_device_id nvt_match_table[] = {
 	{ .compatible = "novatek,nt36532e-ts",},
 	{ .compatible = "novatek,NVT-ts-spi",},
 	{ },
