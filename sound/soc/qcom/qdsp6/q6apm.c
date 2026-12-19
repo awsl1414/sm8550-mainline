@@ -156,7 +156,7 @@ static int q6apm_get_apm_state(struct q6apm *apm)
 	if (ret)
 		return ret;
 
-	return apm->state;
+	return READ_ONCE(apm->state);
 }
 
 /*
@@ -174,22 +174,25 @@ static bool q6apm_wait_spf_ready(struct q6apm *apm)
 	do {
 		struct gpr_pkt *pkt __free(kfree) =
 			audioreach_alloc_apm_cmd_pkt(0, APM_CMD_GET_SPF_STATE, 0);
+		uint32_t state;
 		long rc;
 
 		if (IS_ERR(pkt))
 			return false;
 
 		mutex_lock(&apm->lock);
-		apm->result.opcode = 0;
-		apm->state = 0;
+		WRITE_ONCE(apm->result.opcode, 0);
+		WRITE_ONCE(apm->state, 0);
 		rc = gpr_send_pkt(gdev, pkt);
 		if (rc >= 0)
 			rc = wait_event_timeout(apm->wait,
-					apm->result.opcode == APM_CMD_RSP_GET_SPF_STATE,
+					smp_load_acquire(&apm->result.opcode) ==
+						APM_CMD_RSP_GET_SPF_STATE,
 					msecs_to_jiffies(Q6APM_SPF_POLL_MS));
+		state = READ_ONCE(apm->state);
 		mutex_unlock(&apm->lock);
 
-		if (apm->state)
+		if (state)
 			return true;
 
 		/* A timeout has already waited, anything else backs off */
@@ -946,20 +949,24 @@ static int apm_probe(gpr_device_t *gdev)
 	idr_init(&apm->modules_idr);
 
 	dev_set_drvdata(dev, apm);
-	g_apm = apm;
 
 	if (!q6apm_wait_spf_ready(apm))
 		dev_warn(dev, "SPF not ready\n");
 
+	g_apm = apm;
+
 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
 	if (ret < 0) {
+		g_apm = NULL;
 		dev_err(dev, "failed to register q6apm: %d\n", ret);
 		return ret;
 	}
 
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
-	if (ret)
+	if (ret) {
+		g_apm = NULL;
 		snd_soc_unregister_component(dev);
+	}
 
 	return ret;
 }
@@ -998,10 +1005,10 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 	switch (hdr->opcode) {
 	case APM_CMD_RSP_GET_SPF_STATE:
-		apm->result.opcode = hdr->opcode;
-		apm->result.status = 0;
-		/* First word of result it state */
-		apm->state = result->opcode;
+		/* First word of result is state */
+		WRITE_ONCE(apm->state, result->opcode);
+		WRITE_ONCE(apm->result.status, 0);
+		smp_store_release(&apm->result.opcode, hdr->opcode);
 		wake_up(&apm->wait);
 		break;
 	case GPR_BASIC_RSP_RESULT:
