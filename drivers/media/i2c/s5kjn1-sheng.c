@@ -1316,7 +1316,7 @@ static const struct s5kjn1_mode supported_modes[] = {
 		.line_length = 8688,
 		.frame_length = 6400,
 		.max_again = 16,
-		.again = 8,
+		.again = S5KJN1_AGAIN_DEFAULT,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_8160x6120_regs),
 			.regs = s5kjn1_8160x6120_regs,
@@ -1335,7 +1335,7 @@ static const struct s5kjn1_mode supported_modes[] = {
 		.line_length = 5888,
 		.frame_length = 3164,
 		.max_again = S5KJN1_AGAIN_MAX,
-		.again = 32,
+		.again = S5KJN1_AGAIN_DEFAULT,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_4080x3060_regs),
 			.regs = s5kjn1_4080x3060_regs,
@@ -1354,7 +1354,7 @@ static const struct s5kjn1_mode supported_modes[] = {
 		.line_length = 5888,
 		.frame_length = 3164,
 		.max_again = S5KJN1_AGAIN_MAX,
-		.again = 32,
+		.again = S5KJN1_AGAIN_DEFAULT,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_4080x2296_regs),
 			.regs = s5kjn1_4080x2296_regs,
@@ -1373,7 +1373,7 @@ static const struct s5kjn1_mode supported_modes[] = {
 		.line_length = 4096,
 		.frame_length = 2274,
 		.max_again = S5KJN1_AGAIN_MAX,
-		.again = 32,
+		.again = S5KJN1_AGAIN_DEFAULT,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(s5kjn1_3840x2160_regs),
 			.regs = s5kjn1_3840x2160_regs,
@@ -1508,6 +1508,9 @@ static int s5kjn1_s_stream(struct v4l2_subdev *sd, int on)
 		pm_runtime_put_autosuspend(&client->dev);
 	}
 
+	/* handler->lock is s5kjn1->mutex, so use the unlocked helper. */
+	__v4l2_ctrl_grab(s5kjn1->hflip, on);
+	__v4l2_ctrl_grab(s5kjn1->vflip, on);
 	s5kjn1->streaming = on;
 	mutex_unlock(&s5kjn1->mutex);
 

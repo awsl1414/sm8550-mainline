@@ -1311,6 +1311,9 @@ static int ov32d40_s_stream(struct v4l2_subdev *sd, int on)
 		pm_runtime_put_autosuspend(&client->dev);
 	}
 
+	/* handler->lock is ov32d40->mutex, so use the unlocked helper. */
+	__v4l2_ctrl_grab(ov32d40->hflip, on);
+	__v4l2_ctrl_grab(ov32d40->vflip, on);
 	ov32d40->streaming = on;
 	mutex_unlock(&ov32d40->mutex);
 
@@ -1612,7 +1615,7 @@ static int ov32d40_initialize_controls(struct ov32d40 *ov32d40)
 
 	handler = &ov32d40->ctrl_handler;
 	mode = ov32d40->cur_mode;
-	ret = v4l2_ctrl_handler_init(handler, 7);
+	ret = v4l2_ctrl_handler_init(handler, 9);
 	if (ret)
 		return ret;
 
