@@ -187,34 +187,7 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
 {
 	struct msm_drm_private *priv = dev->dev_private;
 	struct msm_kms *kms = priv->kms;
-	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
-	struct drm_crtc *crtc;
-	int i, ret = 0;
-
-	/*
-	 * FIXME: stop setting allow_modeset and move this check to the DPU
-	 * driver.
-	 */
-	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
-				      new_crtc_state, i) {
-		bool old_has_color_hw, new_has_color_hw;
-
-		/*
-		 * Both ctm and gamma_lut consume a DSPP block, which is reserved
-		 * as a CRTC resource only during a modeset.  Treat a presence
-		 * change of either property as a modeset so the DSPP allocation
-		 * is updated accordingly.
-		 */
-		old_has_color_hw = old_crtc_state->ctm ||
-				   old_crtc_state->gamma_lut;
-		new_has_color_hw = new_crtc_state->ctm ||
-				   new_crtc_state->gamma_lut;
-
-		if (old_has_color_hw != new_has_color_hw) {
-			new_crtc_state->mode_changed = true;
-			state->allow_modeset = true;
-		}
-	}
+	int ret = 0;
 
 	if (kms && kms->funcs && kms->funcs->check_mode_changed)
 		ret = kms->funcs->check_mode_changed(kms, state);

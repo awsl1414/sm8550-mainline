@@ -2957,12 +2957,21 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 		return;
 	}
 
+	/*
+	 * Clear the timeout marker before checking frame_busy_mask: the vblank
+	 * IRQ may have completed the frame before the timer was armed (the
+	 * timer is started after encoder kickoff), and leaving timeout_ms
+	 * non-zero makes dpu_encoder_virt_atomic_disable() report a spurious
+	 * "timeout pending" error.
+	 */
+	if (!atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
+		DRM_DEBUG_KMS("id:%u invalid timeout\n", DRMID(drm_enc));
+		return;
+	}
+
 	if (!dpu_enc->frame_busy_mask[0] || !dpu_enc->crtc) {
 		DRM_DEBUG_KMS("id:%u invalid timeout frame_busy_mask=%lu\n",
 			      DRMID(drm_enc), dpu_enc->frame_busy_mask[0]);
-		return;
-	} else if (!atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
-		DRM_DEBUG_KMS("id:%u invalid timeout\n", DRMID(drm_enc));
 		return;
 	}
 
