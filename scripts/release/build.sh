@@ -127,6 +127,7 @@ REQUIRED_CONFIG=(
   QCOM_SPMI_ADC_TM5_GEN3=y
   DRM_MSM=y
   SCSI_UFS_QCOM=y
+  DEBUG_INFO_BTF=y
 )
 for spec in "${REQUIRED_CONFIG[@]}"; do
   check_cfg "$spec"
