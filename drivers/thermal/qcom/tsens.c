@@ -1136,15 +1136,16 @@ static bool tsens_lower_irq_enabled(struct tsens_priv *priv, u32 hw_id)
 
 	ret = regmap_field_read(priv->rf[index], &val);
 	if (ret)
-		return true;
+		return false;
 
 	return !val;
 }
 
-static int __maybe_unused tsens_prepare(struct device *dev)
+static int tsens_prepare(struct device *dev)
 {
 	struct tsens_priv *priv = dev_get_drvdata(dev);
 	unsigned long flags;
+	unsigned int count;
 	u32 saved = 0;
 	unsigned int i;
 
@@ -1160,8 +1161,10 @@ static int __maybe_unused tsens_prepare(struct device *dev)
 	 * enabled so resume can restore the same mask.  UPPER stays armed
 	 * so overheating still wakes the system.
 	 */
+	count = min_t(unsigned int, priv->num_sensors,
+		      BITS_PER_TYPE(priv->lower_irq_saved));
 	spin_lock_irqsave(&priv->ul_lock, flags);
-	for (i = 0; i < priv->num_sensors; i++) {
+	for (i = 0; i < count; i++) {
 		if (tsens_lower_irq_enabled(priv, priv->sensor[i].hw_id))
 			saved |= BIT(i);
 		tsens_set_interrupt(priv, priv->sensor[i].hw_id, LOWER, false);
@@ -1175,20 +1178,23 @@ static int __maybe_unused tsens_prepare(struct device *dev)
 static void tsens_restore_lower_irqs(struct tsens_priv *priv)
 {
 	unsigned long flags;
+	unsigned int count;
 	u32 saved;
 	unsigned int i;
 
+	count = min_t(unsigned int, priv->num_sensors,
+		      BITS_PER_TYPE(priv->lower_irq_saved));
 	spin_lock_irqsave(&priv->ul_lock, flags);
 	saved = priv->lower_irq_saved;
 	priv->lower_irq_saved = 0;
-	for (i = 0; i < priv->num_sensors; i++) {
+	for (i = 0; i < count; i++) {
 		if (saved & BIT(i))
 			tsens_set_interrupt(priv, priv->sensor[i].hw_id, LOWER, true);
 	}
 	spin_unlock_irqrestore(&priv->ul_lock, flags);
 }
 
-static int  __maybe_unused tsens_suspend(struct device *dev)
+static int tsens_suspend(struct device *dev)
 {
 	int ret = 0;
 	struct tsens_priv *priv = dev_get_drvdata(dev);
@@ -1202,7 +1208,7 @@ static int  __maybe_unused tsens_suspend(struct device *dev)
 	return tsens_suspend_common(priv);
 }
 
-static int __maybe_unused tsens_resume(struct device *dev)
+static int tsens_resume(struct device *dev)
 {
 	int ret = 0;
 	struct tsens_priv *priv = dev_get_drvdata(dev);
@@ -1219,7 +1225,7 @@ static int __maybe_unused tsens_resume(struct device *dev)
 	return ret;
 }
 
-static void __maybe_unused tsens_complete(struct device *dev)
+static void tsens_complete(struct device *dev)
 {
 	struct tsens_priv *priv = dev_get_drvdata(dev);
 
@@ -1233,7 +1239,7 @@ static void __maybe_unused tsens_complete(struct device *dev)
 static const struct dev_pm_ops tsens_pm_ops = {
 	.prepare = pm_sleep_ptr(tsens_prepare),
 	.complete = pm_sleep_ptr(tsens_complete),
-	SET_SYSTEM_SLEEP_PM_OPS(tsens_suspend, tsens_resume)
+	SYSTEM_SLEEP_PM_OPS(tsens_suspend, tsens_resume)
 };
 
 static const struct of_device_id tsens_table[] = {
@@ -1547,7 +1553,7 @@ static struct platform_driver tsens_driver = {
 	.remove = tsens_remove,
 	.driver = {
 		.name = "qcom-tsens",
-		.pm	= &tsens_pm_ops,
+		.pm	= pm_sleep_ptr(&tsens_pm_ops),
 		.of_match_table = tsens_table,
 	},
 };

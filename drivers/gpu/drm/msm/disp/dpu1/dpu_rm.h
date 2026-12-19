@@ -52,6 +52,7 @@ struct dpu_rm_sspp_requirements {
  * @num_lm:       number of layer mixers used
  * @num_intf:     number of interfaces the panel is mounted on
  * @num_dspp:     number of dspp blocks used
+ * @dspp_required: all LMs must have a DSPP (color management is requested)
  * @num_dsc:      number of Display Stream Compression (DSC) blocks used
  * @num_cdm:      indicates how many outputs are requesting cdm block for
  *                    this display topology
@@ -61,6 +62,7 @@ struct msm_display_topology {
 	u32 num_lm;
 	u32 num_intf;
 	u32 num_dspp;
+	bool dspp_required;
 	u32 num_dsc;
 	int num_cdm;
 	bool cwb_enabled;

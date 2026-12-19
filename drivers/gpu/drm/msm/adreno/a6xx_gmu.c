@@ -19,8 +19,6 @@
 #include "msm_gpu_trace.h"
 #include "msm_mmu.h"
 
-#define A6XX_FAULT_COREDUMP_WAIT_MS	2000
-
 /*
  * Clear the warm-boot marker so the next resume after a hang performs a clean
  * cold boot instead of skipping firmware load.  A7xx and A8xx share
@@ -1456,10 +1454,12 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 
 	/*
 	 * Turn on the GMU firmware fault interrupt after we know the boot
-	 * sequence is successful
+	 * sequence is successful. Clear gmu->hung before enabling hfi_irq so
+	 * a CM3 fault during initial frequency setup cannot be overwritten.
 	 */
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_CLR, ~0);
 	gmu_write(gmu, REG_A6XX_GMU_GMU2HOST_INTR_MASK, ~A6XX_HFI_IRQ_MASK);
+	gmu->hung = false;
 	enable_irq(gmu->hfi_irq);
 
 	/* Set the GPU to the current freq */
@@ -1468,9 +1468,6 @@ int a6xx_gmu_resume(struct a6xx_gpu *a6xx_gpu)
 	/* Clear the boot bus quota to allow GMU-driven BW scaling */
 	if (a6xx_gmu_scales_bw(gmu))
 		dev_pm_opp_set_opp(&gpu->pdev->dev, NULL);
-
-	/* Only mark the GMU healthy after firmware boot and HFI setup succeeded */
-	gmu->hung = false;
 
 	return 0;
 

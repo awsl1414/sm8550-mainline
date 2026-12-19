@@ -27,6 +27,9 @@ struct apm_graph_mgmt_cmd {
 
 #define APM_GRAPH_MGMT_PSIZE(p, n) ALIGN(struct_size(p, sub_graph_id_list, n), 8)
 
+#define Q6APM_SPF_POLL_MS	100
+#define Q6APM_SPF_READY_MS	5000
+
 static struct q6apm *g_apm;
 
 int q6apm_send_cmd_sync(struct q6apm *apm, struct gpr_pkt *pkt,
@@ -146,18 +149,66 @@ static int q6apm_get_apm_state(struct q6apm *apm)
 {
 	struct gpr_pkt *pkt __free(kfree) = audioreach_alloc_apm_cmd_pkt(0,
 								APM_CMD_GET_SPF_STATE, 0);
+	int ret;
+
 	if (IS_ERR(pkt))
 		return PTR_ERR(pkt);
 
-	q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+	ret = q6apm_send_cmd_sync(apm, pkt, APM_CMD_RSP_GET_SPF_STATE);
+	if (ret)
+		return ret;
 
-	return apm->state;
+	return READ_ONCE(apm->state);
+}
+
+/*
+ * Right after the DSP boots the SPF drops commands without replying, so a
+ * single GET_SPF_STATE with the 5 s timeout of q6apm_send_cmd_sync() times
+ * out. Poll with a short timeout per try instead: once the component is
+ * registered a sound card can bind and send commands at once, so wait for
+ * SPF to answer before registering it.
+ */
+static bool q6apm_wait_spf_ready(struct q6apm *apm)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(Q6APM_SPF_READY_MS);
+	gpr_device_t *gdev = apm->gdev;
+
+	do {
+		struct gpr_pkt *pkt __free(kfree) =
+			audioreach_alloc_apm_cmd_pkt(0, APM_CMD_GET_SPF_STATE, 0);
+		uint32_t state;
+		long rc;
+
+		if (IS_ERR(pkt))
+			return false;
+
+		mutex_lock(&apm->lock);
+		WRITE_ONCE(apm->result.opcode, 0);
+		WRITE_ONCE(apm->state, 0);
+		rc = gpr_send_pkt(gdev, pkt);
+		if (rc >= 0)
+			rc = wait_event_timeout(apm->wait,
+					smp_load_acquire(&apm->result.opcode) ==
+						APM_CMD_RSP_GET_SPF_STATE,
+					msecs_to_jiffies(Q6APM_SPF_POLL_MS));
+		state = READ_ONCE(apm->state);
+		mutex_unlock(&apm->lock);
+
+		if (state)
+			return true;
+
+		/* A timeout has already waited, anything else backs off */
+		if (rc)
+			msleep(Q6APM_SPF_POLL_MS);
+	} while (time_before(jiffies, timeout));
+
+	return false;
 }
 
 bool q6apm_is_adsp_ready(void)
 {
 	if (g_apm)
-		return q6apm_get_apm_state(g_apm);
+		return q6apm_get_apm_state(g_apm) > 0;
 
 	return false;
 }
@@ -904,19 +955,24 @@ static int apm_probe(gpr_device_t *gdev)
 	idr_init(&apm->modules_idr);
 
 	dev_set_drvdata(dev, apm);
-	g_apm = apm;
 
-	q6apm_get_apm_state(apm);
+	if (!q6apm_wait_spf_ready(apm))
+		dev_warn(dev, "SPF not ready\n");
+
+	g_apm = apm;
 
 	ret = snd_soc_register_component(dev, &q6apm_audio_component, NULL, 0);
 	if (ret < 0) {
+		g_apm = NULL;
 		dev_err(dev, "failed to register q6apm: %d\n", ret);
 		return ret;
 	}
 
 	ret = of_platform_populate(dev->of_node, NULL, NULL, dev);
-	if (ret)
+	if (ret) {
+		g_apm = NULL;
 		snd_soc_unregister_component(dev);
+	}
 
 	return ret;
 }
@@ -955,10 +1011,10 @@ static int apm_callback(const struct gpr_resp_pkt *data, void *priv, int op)
 
 	switch (hdr->opcode) {
 	case APM_CMD_RSP_GET_SPF_STATE:
-		apm->result.opcode = hdr->opcode;
-		apm->result.status = 0;
-		/* First word of result it state */
-		apm->state = result->opcode;
+		/* First word of result is state */
+		WRITE_ONCE(apm->state, result->opcode);
+		WRITE_ONCE(apm->result.status, 0);
+		smp_store_release(&apm->result.opcode, hdr->opcode);
 		wake_up(&apm->wait);
 		break;
 	case GPR_BASIC_RSP_RESULT:

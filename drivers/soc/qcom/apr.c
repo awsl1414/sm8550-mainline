@@ -263,6 +263,7 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 {
 	uint16_t hdr_size, ver;
 	struct pkt_router_svc *svc = NULL;
+	gpr_port_cb cb = NULL;
 	struct gpr_resp_pkt resp;
 	struct gpr_hdr *hdr;
 	unsigned long flags;
@@ -298,6 +299,8 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 
 	spin_lock_irqsave(&gpr->svcs_lock, flags);
 	svc = idr_find(&gpr->svcs_idr, hdr->dest_port);
+	if (svc)
+		cb = READ_ONCE(svc->callback);
 	spin_unlock_irqrestore(&gpr->svcs_lock, flags);
 
 	if (!svc) {
@@ -306,8 +309,8 @@ static int gpr_do_rx_callback(struct packet_router *gpr, struct apr_rx_buf *abuf
 		return -EINVAL;
 	}
 
-	if (svc->callback)
-		svc->callback(&resp, svc->priv, 0);
+	if (cb)
+		cb(&resp, svc->priv, 0);
 
 	return 0;
 }
@@ -342,11 +345,30 @@ static int apr_device_probe(struct device *dev)
 {
 	struct apr_device *adev = to_apr_device(dev);
 	struct apr_driver *adrv = to_apr_driver(dev->driver);
+	struct packet_router *apr = dev_get_drvdata(adev->dev.parent);
+	unsigned long flags;
 	int ret;
 
+	/*
+	 * Install the callback before probe: GPR drivers such as q6apm send
+	 * commands and wait for replies from their probe function, and the RX
+	 * path only dispatches to svc->callback.
+	 */
+	spin_lock_irqsave(&apr->svcs_lock, flags);
+	WRITE_ONCE(adev->svc.callback, adrv->gpr_callback);
+	spin_unlock_irqrestore(&apr->svcs_lock, flags);
 	ret = adrv->probe(adev);
-	if (!ret)
-		adev->svc.callback = adrv->gpr_callback;
+	if (ret) {
+		spin_lock_irqsave(&apr->svcs_lock, flags);
+		WRITE_ONCE(adev->svc.callback, NULL);
+		spin_unlock_irqrestore(&apr->svcs_lock, flags);
+		/*
+		 * Wait for any RX callback that already loaded svc->callback
+		 * to finish before driver core tears down drvdata/devm state.
+		 */
+		if (adrv->gpr_callback)
+			flush_work(&apr->rx_work);
+	}
 
 	return ret;
 }

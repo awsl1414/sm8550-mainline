@@ -2434,14 +2434,14 @@ static int tx_macro_runtime_resume(struct device *dev)
 	return 0;
 }
 
-static int __maybe_unused tx_macro_system_suspend(struct device *dev)
+static int tx_macro_system_suspend(struct device *dev)
 {
 	struct tx_macro *tx = dev_get_drvdata(dev);
 
 	return lpass_macro_system_suspend(dev, tx->pds);
 }
 
-static int __maybe_unused tx_macro_system_resume(struct device *dev)
+static int tx_macro_system_resume(struct device *dev)
 {
 	struct tx_macro *tx = dev_get_drvdata(dev);
 

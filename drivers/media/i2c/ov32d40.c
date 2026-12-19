@@ -44,6 +44,18 @@
 /* Most likely not actual test pattern reg */
 #define OV32D40_REG_TEST_PATTERN	CCI_REG8(0x4308)
 
+/*
+ * Timing control 20/21 carry the vertical/horizontal flip bits (bit 2 of
+ * each register).  The init table programs the sensor's hardware-normal
+ * orientation (0x3820 = 0x02, 0x3821 = 0x16):
+ *   VFLIP: bit 2 clear (0x02) = normal, bit 2 set (0x06) = flipped.
+ *   HFLIP: bit 2 set (0x16) = normal, bit 2 clear (0x12) = mirrored.
+ * OV32D40's 4-cell mirror/flip keeps the SBGGR10 Bayer order invariant.
+ */
+#define OV32D40_REG_TIMING_CTRL_20	CCI_REG8(0x3820)
+#define OV32D40_REG_TIMING_CTRL_21	CCI_REG8(0x3821)
+#define OV32D40_TIMING_CTRL_FLIP	BIT(2)
+
 #define OV32D40_NATIVE_WIDTH		6592U
 #define OV32D40_NATIVE_HEIGHT		4960U
 #define OV32D40_PIXEL_ARRAY_LEFT	32U
@@ -72,6 +84,7 @@ struct ov32d40_mode {
 	struct v4l2_rect crop;
 	u32 line_length;
 	u32 frame_length;
+	u8 vts_div;
 	const struct ov32d40_reg_list reg_list;
 };
 
@@ -99,6 +112,8 @@ struct ov32d40 {
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *hflip;
+	struct v4l2_ctrl *vflip;
 
 	const struct ov32d40_mode *cur_mode;
 };
@@ -144,8 +159,8 @@ static const struct cci_reg_sequence ov32d40_init_regs[] = {
 	{ CCI_REG8(0x3718), 0x10 },
 	{ CCI_REG8(0x3729), 0x7c },
 	{ CCI_REG8(0x37c0), 0x17 },
-	{ CCI_REG8(0x3820), 0x06 },
-	{ CCI_REG8(0x3821), 0x12 },
+	{ CCI_REG8(0x3820), 0x02 },
+	{ CCI_REG8(0x3821), 0x16 },
 	{ CCI_REG8(0x3828), 0x00 },
 	{ CCI_REG8(0x382a), 0x80 },
 	{ CCI_REG8(0x383a), 0x01 },
@@ -1126,6 +1141,12 @@ static u64 to_pixel_rate(u32 f_index)
 	return pixel_rate;
 }
 
+/*
+ * line_length and frame_length are expressed in pixel_rate (673.92 MHz) units
+ * so HBLANK/VBLANK stay non-negative and match real frame times; the sensor's
+ * internal SCLK is ~100 MHz (1182*2820*30, 3920*2551*10). vts_div scales the
+ * pixel_rate-unit VTS back to OV32D40_REG_FRAME_LENGTH.
+ */
 static const struct ov32d40_mode supported_modes[] = {
 	/* 6k 4:3 10fps */
 	{
@@ -1137,8 +1158,9 @@ static const struct ov32d40_mode supported_modes[] = {
 			.width = 6528,
 			.height = 4896,
 		},
-		.line_length = 3920,
-		.frame_length = 2551,
+		.line_length = 13209,
+		.frame_length = 5102,
+		.vts_div = 2,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(ov32d40_6528x4896_regs),
 			.regs = ov32d40_6528x4896_regs,
@@ -1154,8 +1176,9 @@ static const struct ov32d40_mode supported_modes[] = {
 			.width = 3264 * 2,
 			.height = 2448 * 2,
 		},
-		.line_length = 1182,
+		.line_length = 7966,
 		.frame_length = 2820,
+		.vts_div = 1,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(ov32d40_3264x2448_regs),
 			.regs = ov32d40_3264x2448_regs,
@@ -1171,8 +1194,9 @@ static const struct ov32d40_mode supported_modes[] = {
 			.width = 3264 * 2,
 			.height = 1836 * 2,
 		},
-		.line_length = 1182,
+		.line_length = 7966,
 		.frame_length = 2820,
+		.vts_div = 1,
 		.reg_list = {
 			.num_of_regs = ARRAY_SIZE(ov32d40_3264x1836_regs),
 			.regs = ov32d40_3264x1836_regs,
@@ -1297,6 +1321,9 @@ static int ov32d40_s_stream(struct v4l2_subdev *sd, int on)
 		pm_runtime_put_autosuspend(&client->dev);
 	}
 
+	/* handler->lock is ov32d40->mutex, so use the unlocked helper. */
+	__v4l2_ctrl_grab(ov32d40->hflip, on);
+	__v4l2_ctrl_grab(ov32d40->vflip, on);
 	ov32d40->streaming = on;
 	mutex_unlock(&ov32d40->mutex);
 
@@ -1308,6 +1335,14 @@ unlock_and_return:
 	mutex_unlock(&ov32d40->mutex);
 
 	return ret;
+}
+
+static s32 ov32d40_calc_exposure_max(const struct ov32d40_mode *mode, s32 vblank)
+{
+	s32 frame_length = (mode->height + vblank) / mode->vts_div;
+
+	return max_t(s32, frame_length - OV32D40_EXPOSURE_MAX_MARGIN,
+		     OV32D40_EXPOSURE_MIN);
 }
 
 static int ov32d40_enum_mbus_code(struct v4l2_subdev *sd,
@@ -1371,7 +1406,7 @@ static int ov32d40_set_fmt(struct v4l2_subdev *sd,
 	struct ov32d40 *ov32d40 = to_ov32d40(sd);
 	const struct ov32d40_mode *mode;
 	struct v4l2_rect *crop;
-	s32 vblank_def, hblank_def;
+	s32 vblank_def, vblank_max, hblank_def, exposure_max;
 	int ret = 0;
 
 	mode = v4l2_find_nearest_size(supported_modes,
@@ -1399,14 +1434,22 @@ static int ov32d40_set_fmt(struct v4l2_subdev *sd,
 		ov32d40->cur_mode = mode;
 
 		vblank_def = mode->frame_length - mode->height;
+		vblank_max = OV32D40_FRAME_LENGTH_MAX * mode->vts_div - mode->height;
 		__v4l2_ctrl_modify_range(ov32d40->vblank, vblank_def,
-					 OV32D40_FRAME_LENGTH_MAX - mode->height, 1,
+					 vblank_max, mode->vts_div,
 					 vblank_def);
 		__v4l2_ctrl_s_ctrl(ov32d40->vblank, vblank_def);
 
 		hblank_def = mode->line_length - mode->width;
 		__v4l2_ctrl_modify_range(ov32d40->hblank, hblank_def, hblank_def, 1,
 					 hblank_def);
+
+		exposure_max = ov32d40_calc_exposure_max(mode, vblank_def);
+		__v4l2_ctrl_modify_range(ov32d40->exposure,
+					 ov32d40->exposure->minimum, exposure_max,
+					 ov32d40->exposure->step,
+					 min_t(s32, ov32d40->exposure->default_value,
+					       exposure_max));
 	}
 
 out_unlock:
@@ -1475,12 +1518,13 @@ static int ov32d40_set_ctrl(struct v4l2_ctrl *ctrl)
 	/* Propagate change of current control to all related controls */
 	if (ctrl->id == V4L2_CID_VBLANK) {
 		/* Update max exposure while meeting expected vblanking */
-		max_expo = ov32d40->cur_mode->height + ctrl->val -
-			   OV32D40_EXPOSURE_MAX_MARGIN;
+		max_expo = ov32d40_calc_exposure_max(ov32d40->cur_mode,
+						     ctrl->val);
 		__v4l2_ctrl_modify_range(ov32d40->exposure,
 					 ov32d40->exposure->minimum, max_expo,
 					 ov32d40->exposure->step,
-					 ov32d40->exposure->default_value);
+					 min_t(s32, ov32d40->exposure->default_value,
+					       max_expo));
 	}
 
 	/* V4L2 controls values will be applied only when power is already up */
@@ -1496,7 +1540,8 @@ static int ov32d40_set_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_VBLANK:
 		ret = cci_write(ov32d40->regmap, OV32D40_REG_FRAME_LENGTH,
-				ov32d40->cur_mode->height + ctrl->val, NULL);
+				(ov32d40->cur_mode->height + ctrl->val) /
+				ov32d40->cur_mode->vts_div, NULL);
 		break;
 	case V4L2_CID_TEST_PATTERN:
 		if (ctrl->val)
@@ -1504,6 +1549,22 @@ static int ov32d40_set_ctrl(struct v4l2_ctrl *ctrl)
 		else
 			cci_write(ov32d40->regmap, CCI_REG8(0x3019), 0xd2, NULL);
 		ret = cci_write(ov32d40->regmap, OV32D40_REG_TEST_PATTERN, ctrl->val, NULL);
+		break;
+	case V4L2_CID_HFLIP:
+		/* 0x3821 bit 2: 1 = normal (0x16), 0 = horizontally mirrored (0x12). */
+		ret = cci_update_bits(ov32d40->regmap,
+				      OV32D40_REG_TIMING_CTRL_21,
+				      OV32D40_TIMING_CTRL_FLIP,
+				      ctrl->val ? 0 : OV32D40_TIMING_CTRL_FLIP,
+				      NULL);
+		break;
+	case V4L2_CID_VFLIP:
+		/* 0x3820 bit 2: 0 = normal (0x02), 1 = vertically flipped (0x06). */
+		ret = cci_update_bits(ov32d40->regmap,
+				      OV32D40_REG_TIMING_CTRL_20,
+				      OV32D40_TIMING_CTRL_FLIP,
+				      ctrl->val ? OV32D40_TIMING_CTRL_FLIP : 0,
+				      NULL);
 		break;
 	default:
 		ret = -EINVAL;
@@ -1552,13 +1613,13 @@ static int ov32d40_initialize_controls(struct ov32d40 *ov32d40)
 	struct v4l2_ctrl *ctrl;
 	struct v4l2_fwnode_device_properties props;
 	s32 exposure_max;
-	s32 vblank_def, hblank_def;
+	s32 vblank_def, vblank_max, hblank_def;
 	s32 pixel_rate;
 	int ret;
 
 	handler = &ov32d40->ctrl_handler;
 	mode = ov32d40->cur_mode;
-	ret = v4l2_ctrl_handler_init(handler, 7);
+	ret = v4l2_ctrl_handler_init(handler, 9);
 	if (ret)
 		return ret;
 
@@ -1578,12 +1639,13 @@ static int ov32d40_initialize_controls(struct ov32d40 *ov32d40)
 					     hblank_def, hblank_def, 1, hblank_def);
 
 	vblank_def = mode->frame_length - mode->height;
+	vblank_max = OV32D40_FRAME_LENGTH_MAX * mode->vts_div - mode->height;
 	ov32d40->vblank = v4l2_ctrl_new_std(handler, &ov32d40_ctrl_ops,
 					     V4L2_CID_VBLANK, vblank_def,
-					     OV32D40_FRAME_LENGTH_MAX - mode->height,
-					     1, vblank_def);
+					     vblank_max, mode->vts_div,
+					     vblank_def);
 
-	exposure_max = mode->frame_length - OV32D40_EXPOSURE_MAX_MARGIN;
+	exposure_max = ov32d40_calc_exposure_max(mode, vblank_def);
 	ov32d40->exposure = v4l2_ctrl_new_std(handler, &ov32d40_ctrl_ops,
 					       V4L2_CID_EXPOSURE,
 					       OV32D40_EXPOSURE_MIN,
@@ -1599,6 +1661,12 @@ static int ov32d40_initialize_controls(struct ov32d40 *ov32d40)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(ov32d40_test_pattern_menu) - 1,
 				     0, 0, ov32d40_test_pattern_menu);
+
+	ov32d40->hflip = v4l2_ctrl_new_std(handler, &ov32d40_ctrl_ops,
+					   V4L2_CID_HFLIP, 0, 1, 1, 0);
+
+	ov32d40->vflip = v4l2_ctrl_new_std(handler, &ov32d40_ctrl_ops,
+					   V4L2_CID_VFLIP, 0, 1, 1, 0);
 
 	if (handler->error) {
 		ret = handler->error;

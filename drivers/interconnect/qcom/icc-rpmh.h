@@ -159,15 +159,16 @@ struct qcom_icc_desc {
 	bool qos_requires_clocks;
 
 	/*
-	 * Optional initial bandwidth floor policy used by
-	 * qcom_icc_aggregate().  When @init_floor_bcm is set the core's
-	 * INT_MAX init floor is replaced by @init_floor_value for nodes that
-	 * use that BCM, in the buckets in @init_floor_buckets.  When it is
-	 * NULL the core's INT_MAX floor is kept in every bucket, which is
-	 * the legacy behaviour.
+	 * Optional initial bandwidth floor override used by
+	 * qcom_icc_aggregate().  When @init_floor_drop_buckets is non-zero,
+	 * the core's pre-sync_state INT_MAX floor is dropped in those buckets
+	 * while all other buckets retain node->init_avg and node->init_peak.
+	 * If @init_floor_bcm is also set, nodes that belong to that BCM keep
+	 * their floor clamped to @init_floor_value in the dropped buckets
+	 * instead of falling to 0.
 	 */
 	const char *init_floor_bcm;
-	u32 init_floor_buckets;
+	u32 init_floor_drop_buckets;
 	u32 init_floor_value;
 };
 

@@ -31,7 +31,7 @@ OUT_DIR="${OUT_DIR:-$ROOT/out}"
 CONFIG_FILE="${CONFIG_FILE:-$ROOT/scripts/release/sm8550.config}"
 MKBOOTIMG="${MKBOOTIMG:-$ROOT/scripts/release/mkbootimg}"
 LLVM="${LLVM:-1}"
-JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1)}"
+JOBS="${JOBS:-$(nproc)}"
 CCACHE="${CCACHE:-auto}"
 
 log() { printf '[build] %s\n' "$*"; }
@@ -62,6 +62,10 @@ LD_BIN="ld.lld${SUFFIX}"
 command -v "$CLANG_BIN" >/dev/null 2>&1 || die "$CLANG_BIN not found (install clang or set LLVM)"
 command -v "$LD_BIN" >/dev/null 2>&1 || die "$LD_BIN not found (install lld or set LLVM)"
 command -v "llvm-ar${SUFFIX}" >/dev/null 2>&1 || die "llvm-ar${SUFFIX} not found (install llvm)"
+command -v "llvm-strip${SUFFIX}" >/dev/null 2>&1 || die "llvm-strip${SUFFIX} not found (install llvm)"
+command -v pahole >/dev/null 2>&1 || die "pahole not found (install dwarves)"
+command -v dpkg-deb >/dev/null 2>&1 || die "dpkg-deb not found (install dpkg)"
+command -v sha256sum >/dev/null 2>&1 || die "sha256sum not found (install coreutils)"
 
 MAKE_ARGS=(ARCH=arm64 LLVM="$LLVM")
 
@@ -77,14 +81,6 @@ if [[ "$CCACHE" != "0" ]] && command -v ccache >/dev/null 2>&1; then
   MAKE_ARGS+=(CC="${CC_PREFIX}${CLANG_BIN}" HOSTCC="${CC_PREFIX}${CLANG_BIN}" HOSTCXX="${CC_PREFIX}${CLANGXX_BIN}")
   log "ccache enabled: $CCACHE_DIR"
 fi
-
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$@"
-  else
-    shasum -a 256 "$@"
-  fi
-}
 
 say_tool() {
   printf '[build] %-12s %s\n' "$1" "$2"
@@ -127,6 +123,15 @@ REQUIRED_CONFIG=(
   QCOM_SPMI_ADC_TM5_GEN3=y
   DRM_MSM=y
   SCSI_UFS_QCOM=y
+  DEBUG_INFO_BTF=y
+  EXT4_FS=y
+  BPF_LSM=y
+  QCOM_SPMI_TEMP_ALARM=y
+  CFI=y
+  CFI_PERMISSIVE=n
+  SECURITY_YAMA=y
+  ZSWAP_DEFAULT_ON=y
+  ZSWAP_SHRINKER_DEFAULT_ON=y
 )
 for spec in "${REQUIRED_CONFIG[@]}"; do
   check_cfg "$spec"
@@ -157,8 +162,9 @@ mkdir -p "$OUT_DIR"
 STAGE="$OUT_DIR/.staging"
 PKGDIR="$STAGE/linux-xiaomi-sheng"
 mkdir -p "$PKGDIR/boot" "$PKGDIR/DEBIAN"
+chmod 0755 "$PKGDIR/DEBIAN"
 
-make -j"$JOBS" "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="$PKGDIR" modules_install
+make -j"$JOBS" "${MAKE_ARGS[@]}" INSTALL_MOD_PATH="$PKGDIR" INSTALL_MOD_STRIP=1 modules_install
 rm -rf "$PKGDIR/lib/modules/${KVER}/build" "$PKGDIR/lib/modules/${KVER}/source"
 [[ -d "$PKGDIR/lib/modules/$KVER" ]] || die "modules_install did not create lib/modules/$KVER"
 
@@ -183,34 +189,7 @@ Description: Kernel and Modules for Xiaomi Pad 6S Pro (sheng)
 EOF
 
 DEB="$OUT_DIR/linux-xiaomi-sheng.deb"
-if command -v dpkg-deb >/dev/null 2>&1; then
-  dpkg-deb --build --root-owner-group "$PKGDIR" "$DEB" >/dev/null
-else
-  # Minimal fallback for hosts without dpkg (e.g. Arch build machines).
-  # Writes the ar archive directly: GNU ar on macOS adds a __.SYMDEF member
-  # and ranlib noise, which makes the result unreadable for dpkg/bsdtar.
-  command -v tar >/dev/null 2>&1 || die "need dpkg-deb or tar to build the deb"
-  tmpd="$(mktemp -d)"
-  printf '2.0\n' > "$tmpd/debian-binary"
-  tar --owner=0 --group=0 --numeric-owner -C "$PKGDIR/DEBIAN" -czf "$tmpd/control.tar.gz" .
-  tar --owner=0 --group=0 --numeric-owner -C "$PKGDIR" --exclude=./DEBIAN -czf "$tmpd/data.tar.gz" .
-  python3 - "$tmpd" "$DEB" <<'PYEOF'
-import os, sys
-tmpd, out_path = sys.argv[1], sys.argv[2]
-with open(out_path, "wb") as out:
-    out.write(b"!<arch>\n")
-    for name in ("debian-binary", "control.tar.gz", "data.tar.gz"):
-        data = open(os.path.join(tmpd, name), "rb").read()
-        hdr = f"{name:<16}{0:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode()
-        if len(hdr) != 60:
-            raise SystemExit(f"bad ar header length for {name}")
-        out.write(hdr)
-        out.write(data)
-        if len(data) % 2:
-            out.write(b"\n")
-PYEOF
-  rm -rf "$tmpd"
-fi
+dpkg-deb --build --root-owner-group "$PKGDIR" "$DEB" >/dev/null
 log "built $DEB"
 
 # ---- boot images ----------------------------------------------------------
@@ -245,7 +224,7 @@ cp "$ROOT/.config" "$OUT_DIR/sm8550.config"
 
 (
   cd "$OUT_DIR"
-  sha256 \
+  sha256sum \
     boot_sheng_dualboot.img \
     boot_sheng_dualboot_plymouth.img \
     boot_sheng_singleboot.img \

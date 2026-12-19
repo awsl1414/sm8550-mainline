@@ -129,8 +129,9 @@ static int a6xx_hfi_wait_for_msg_interrupt(struct a6xx_gmu *gmu, u32 id, u32 seq
 	if (ret) {
 		if (coredump_timeout)
 			dev_err(gmu->dev,
-				"Message %s id %d timed out waiting for fault coredump completion (2s)\n",
-				a6xx_hfi_msg_id[id], seqnum);
+				"Message %s id %d timed out waiting for fault coredump completion (%ums)\n",
+				a6xx_hfi_msg_id[id], seqnum,
+				A6XX_FAULT_COREDUMP_WAIT_MS);
 		else
 			dev_err(gmu->dev,
 				"Message %s id %d timed out waiting for response\n",

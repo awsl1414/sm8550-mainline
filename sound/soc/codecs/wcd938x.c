@@ -3570,7 +3570,7 @@ static struct regmap *wcd938x_tx_regmap(struct wcd938x_priv *wcd938x)
 	return wcd938x->sdw_priv[AIF1_CAP]->regmap;
 }
 
-static int __maybe_unused wcd938x_suspend_late(struct device *dev)
+static int wcd938x_suspend_late(struct device *dev)
 {
 	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
 	struct regmap *tx_regmap = wcd938x_tx_regmap(wcd938x);
@@ -3599,7 +3599,7 @@ static int __maybe_unused wcd938x_suspend_late(struct device *dev)
 	return 0;
 }
 
-static int __maybe_unused wcd938x_resume_early(struct device *dev)
+static int wcd938x_resume_early(struct device *dev)
 {
 	struct wcd938x_priv *wcd938x = dev_get_drvdata(dev);
 	int ret;

@@ -414,6 +414,11 @@ static void nvt_power_supply_work(struct work_struct *work)
 	int supplied;
 	int ret;
 
+	/*
+	 * nvt_power_supply_restore() runs from the IRQ handler with ts->lock
+	 * held and takes power_supply_lock, so take them in the same order.
+	 */
+	mutex_lock(&ts_core->lock);
 	mutex_lock(&ts_core->power_supply_lock);
 	if (READ_ONCE(bTouchIsAwake) != 1)
 		goto out;
@@ -424,6 +429,8 @@ static void nvt_power_supply_work(struct work_struct *work)
 
 	ts_core->power_supply_status = supplied;
 	command[1] = supplied ? 0x53 : 0x51;
+	if (nvt_set_page(ts_core->mmap->EVENT_BUF_ADDR))
+		goto out;
 	ret = CTP_SPI_WRITE(ts_core->client, command, sizeof(command));
 	if (ret)
 		NVT_ERR("USB status set failed, ret=%d\n", ret);
@@ -432,6 +439,7 @@ static void nvt_power_supply_work(struct work_struct *work)
 
 out:
 	mutex_unlock(&ts_core->power_supply_lock);
+	mutex_unlock(&ts_core->lock);
 }
 
 static int nvt_power_supply_callback(struct notifier_block *nb,
@@ -1345,6 +1353,9 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 
 	mutex_lock(&ts->lock);
 
+	if (!READ_ONCE(ts->driver_ready))
+		goto XFER_ERROR;
+
 	if (ts->dev_pm_suspend) {
 		ret = wait_for_completion_timeout(&ts->dev_pm_suspend_completion, msecs_to_jiffies(500));
 		if (!ret) {
@@ -1353,14 +1364,15 @@ static irqreturn_t nvt_ts_work_func(int irq, void *data)
 		}
 	}
 
-	if (READ_ONCE(ts->thp_capture_enabled)) {
-		ret = nvt_thp_read_frame(fw_state);
-		frame_captured = ret >= 0;
-	} else {
-		nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
-		fw_state[0] = 0;
-		ret = CTP_SPI_READ(ts->client, fw_state, sizeof(fw_state));
-	}
+	/*
+	 * Xiaomi's THP firmware expects the host to drain the complete event
+	 * frame (256-byte event buffer + THP frame) on every interrupt, as the
+	 * vendor driver does. Reading only the first 7 bytes leaves the frame
+	 * unconsumed and the controller's watchdog resets the firmware, which
+	 * then reports 0xFD until it is re-downloaded.
+	 */
+	ret = nvt_thp_read_frame(fw_state);
+	frame_captured = ret >= 0 && READ_ONCE(ts->thp_capture_enabled);
 	if (ret < 0) {
 		NVT_ERR("CTP_SPI_READ failed.(%d)\n", ret);
 		goto XFER_ERROR;
@@ -1549,6 +1561,21 @@ static void nvt_resume_work(struct work_struct *work)
 	nvt_ts_resume(&ts_core->client->dev);
 }
 
+static void nvt_remove_panel_follower(struct nvt_ts_data *ts)
+{
+#if defined(CONFIG_DRM_PANEL)
+	/*
+	 * Removing the follower may invoke the panel callbacks -> nvt_ts_suspend,
+	 * so detach while ts, its locks and workqueue are still alive. A devm
+	 * action would run after ts is freed and dereference NULL.
+	 */
+	if (ts->panel_follower_registered) {
+		drm_panel_remove_follower(&ts->panel_follower);
+		ts->panel_follower_registered = false;
+	}
+#endif
+}
+
 /*******************************************************
 Description:
 	Novatek touchscreen driver probe function.
@@ -1652,7 +1679,13 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	/* If the device follows a DRM panel, configure panel follower */
 	if (drm_is_panel_follower(&client->dev)) {
 		ts->panel_follower.funcs = &nt36xxx_panel_follower_funcs;
-		devm_drm_panel_add_follower(&client->dev, &ts->panel_follower);
+		ret = drm_panel_add_follower(&client->dev, &ts->panel_follower);
+		if (ret) {
+			if (ret != -EPROBE_DEFER)
+				NVT_ERR("failed to add panel follower: %d\n", ret);
+			goto err_chipvertrim_failed;
+		}
+		ts->panel_follower_registered = true;
 	}
 #endif
 
@@ -1720,6 +1753,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	ts->ic_state = NVT_IC_INIT;
 	ts->dev_pm_suspend = false;
 	init_completion(&ts->dev_pm_suspend_completion);
+	init_completion(&ts->boot_fw_done);
 
 #if BOOT_UPDATE_FIRMWARE
 	nvt_fwu_wq = alloc_workqueue("nvt_fwu_wq", WQ_UNBOUND | WQ_MEM_RECLAIM, 1);
@@ -1775,7 +1809,18 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	if (ret)
 		goto err_create_thp_proc;
 
+	/*
+	 * The boot firmware update runs on nvt_fwu_wq while the IC is still in
+	 * bootloader mode. Enabling the IRQ before it finishes lets the handler
+	 * read the pre-firmware event buffer (0xFD/0xFE) and kick off the WDT
+	 * recovery path concurrently with the boot download.
+	 */
+	if (!wait_for_completion_timeout(&ts->boot_fw_done,
+					 msecs_to_jiffies(3000)))
+		NVT_ERR("boot firmware update timed out\n");
+
 	bTouchIsAwake = 1;
+	WRITE_ONCE(ts->driver_ready, true);
 	NVT_LOG("end\n");
 
 	nvt_irq_enable(true);
@@ -1783,6 +1828,7 @@ static int32_t nvt_ts_probe(struct spi_device *client)
 	return 0;
 
 err_create_thp_proc:
+	nvt_remove_panel_follower(ts);
 	if (ts->thp_status_proc)
 		proc_remove(ts->thp_status_proc);
 	if (ts->thp_stylus_proc)
@@ -1793,8 +1839,20 @@ err_create_thp_proc:
 		proc_remove(ts->thp_raw_proc);
 	power_supply_unreg_notifier(&ts->power_supply_notifier);
 	ts->power_supply_registered = false;
-	cancel_work_sync(&ts->power_supply_work);
 err_register_power_supply_notifier:
+	nvt_remove_panel_follower(ts);
+#if BOOT_UPDATE_FIRMWARE
+	/*
+	 * Boot_Update_Firmware() calls nvt_power_supply_restore(), which takes
+	 * power_supply_lock and queues onto event_wq.
+	 */
+	if (nvt_fwu_wq) {
+		cancel_delayed_work_sync(&ts->nvt_fwu_work);
+		destroy_workqueue(nvt_fwu_wq);
+		nvt_fwu_wq = NULL;
+	}
+#endif
+	cancel_work_sync(&ts->power_supply_work);
 	mutex_destroy(&ts->power_supply_lock);
 	destroy_workqueue(ts->event_wq);
 	ts->event_wq = NULL;
@@ -1808,10 +1866,12 @@ err_alloc_work_thread_failed:
 	}
 err_create_nvt_fwu_wq_failed:
 #endif
+	nvt_remove_panel_follower(ts);
 	free_irq(client->irq, ts);
 err_int_request_failed:
 err_panelwait_failed:
 err_chipvertrim_failed:
+	nvt_remove_panel_follower(ts);
 	vfree(ts->thp_stream_buf);
 	ts->thp_stream_buf = NULL;
 	kfree(ts->thp_frame);
@@ -1851,6 +1911,8 @@ static void nvt_ts_remove(struct spi_device *client)
 {
 	NVT_LOG("Removing driver...\n");
 
+	nvt_remove_panel_follower(ts);
+
 	bTouchIsAwake = 0;
 	nvt_ts_rails_set(ts, false);
 	WRITE_ONCE(ts->thp_capture_enabled, false);
@@ -1863,12 +1925,6 @@ static void nvt_ts_remove(struct spi_device *client)
 		power_supply_unreg_notifier(&ts->power_supply_notifier);
 		ts->power_supply_registered = false;
 	}
-	cancel_work_sync(&ts->power_supply_work);
-	mutex_destroy(&ts->power_supply_lock);
-
-	destroy_workqueue(ts->event_wq);
-	ts->event_wq = NULL;
-
 #if BOOT_UPDATE_FIRMWARE
 	if (nvt_fwu_wq) {
 		cancel_delayed_work_sync(&ts->nvt_fwu_work);
@@ -1876,6 +1932,11 @@ static void nvt_ts_remove(struct spi_device *client)
 		nvt_fwu_wq = NULL;
 	}
 #endif
+	cancel_work_sync(&ts->power_supply_work);
+	mutex_destroy(&ts->power_supply_lock);
+
+	destroy_workqueue(ts->event_wq);
+	ts->event_wq = NULL;
 
 	nvt_irq_enable(false);
 	free_irq(client->irq, ts);
@@ -1915,17 +1976,14 @@ static void nvt_ts_shutdown(struct spi_device *client)
 {
 	NVT_LOG("Shutdown driver...\n");
 
+	nvt_remove_panel_follower(ts);
+
 	nvt_irq_enable(false);
 	nvt_ts_rails_set(ts, false);
 	if (ts->power_supply_registered) {
 		power_supply_unreg_notifier(&ts->power_supply_notifier);
 		ts->power_supply_registered = false;
 	}
-	cancel_work_sync(&ts->power_supply_work);
-
-	destroy_workqueue(ts->event_wq);
-	ts->event_wq = NULL;
-
 #if BOOT_UPDATE_FIRMWARE
 	if (nvt_fwu_wq) {
 		cancel_delayed_work_sync(&ts->nvt_fwu_work);
@@ -1933,6 +1991,10 @@ static void nvt_ts_shutdown(struct spi_device *client)
 		nvt_fwu_wq = NULL;
 	}
 #endif
+	cancel_work_sync(&ts->power_supply_work);
+
+	destroy_workqueue(ts->event_wq);
+	ts->event_wq = NULL;
 }
 
 /*
@@ -2041,6 +2103,11 @@ static int32_t nvt_ts_resume(struct device *dev)
 		return 0;
 	}
 
+	if (!READ_ONCE(ts->driver_ready)) {
+		NVT_LOG("driver not ready, skip resume\n");
+		return 0;
+	}
+
 	/* Rails were cut in suspend, so bring them back before anything else. */
 	if (nvt_ts_rails_set(ts, true))
 		return -EIO;
@@ -2059,12 +2126,15 @@ static int32_t nvt_ts_resume(struct device *dev)
 
 	ts->ic_state = NVT_IC_RESUME_IN;
 
-	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
-	if (nvt_update_firmware(ts->fw_name)) {
+	/*
+	 * Please make sure display reset(RESX) sequence and mipi dsi cmds sent
+	 * before this.  nvt_update_firmware() already checks RESET_STATE_INIT
+	 * internally; the controller stays in RESET_STATE_INIT (0xA0) until
+	 * the idle/doze commands below are acknowledged, so waiting for
+	 * RESET_STATE_REK here only times out.
+	 */
+	if (nvt_update_firmware(ts->fw_name))
 		NVT_ERR("download firmware failed, ignore check fw state\n");
-	} else {
-		nvt_check_fw_reset_state(RESET_STATE_REK);
-	}
 
 	nvt_irq_enable(true);
 
@@ -2077,10 +2147,12 @@ static int32_t nvt_ts_resume(struct device *dev)
 	}
 
 	//enable idle baseline update
-	nvt_set_custom_cmd(0x19, 0x00);
+	if (nvt_set_custom_cmd(0x19, 0x00))
+		NVT_ERR("enable idle baseline update failed\n");
 	nvt_set_doze_delay(120);
 	//enter doze mode
-	nvt_set_custom_cmd(0x01, 0x02);
+	if (nvt_set_custom_cmd(0x01, 0x02))
+		NVT_ERR("enter doze mode failed\n");
 	nvt_thp_restore_stylus();
 
 	mutex_unlock(&ts->lock);
@@ -2101,7 +2173,7 @@ static int panel_prepared(struct drm_panel_follower *follower)
 
 	ts->panel_on = true;
 
-	if (!ts->event_wq) {
+	if (!READ_ONCE(ts->driver_ready) || !ts->event_wq) {
 		return 0;
 	}
 
@@ -2111,12 +2183,40 @@ static int panel_prepared(struct drm_panel_follower *follower)
 	return 0;
 }
 
+/*
+ * Suspend before the panel is disabled (not in panel_unpreparing, which runs
+ * after the display-off/sleep-in DSI commands). The touch MCU is disturbed
+ * while the panel powers down and otherwise reports 0xFD, which trips the
+ * firmware WDT recovery path. The vendor driver suspends on the same early
+ * blank point.
+ */
+static int panel_disabling(struct drm_panel_follower *follower)
+{
+	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
+
+	ts->panel_on = false;
+
+	if (!READ_ONCE(ts->driver_ready))
+		return 0;
+
+	if (ts->event_wq)
+		flush_workqueue(ts->event_wq);
+	return nvt_ts_suspend(&ts->client->dev);
+}
+
 static int panel_unpreparing(struct drm_panel_follower *follower)
 {
 	struct nvt_ts_data *ts = container_of(follower, struct nvt_ts_data, panel_follower);
 
 	ts->panel_on = false;
 
+	if (!READ_ONCE(ts->driver_ready))
+		return 0;
+
+	/*
+	 * Normally panel_disabling() has already suspended the touchscreen; this
+	 * covers a prepared-but-not-enabled panel being unprepared.
+	 */
 	if (ts->event_wq)
 		flush_workqueue(ts->event_wq);
 	return nvt_ts_suspend(&ts->client->dev);
@@ -2124,6 +2224,7 @@ static int panel_unpreparing(struct drm_panel_follower *follower)
 
 static struct drm_panel_follower_funcs nt36xxx_panel_follower_funcs = {
 	.panel_prepared = panel_prepared,
+	.panel_disabling = panel_disabling,
 	.panel_unpreparing = panel_unpreparing,
 };
 #endif
@@ -2136,7 +2237,7 @@ static const struct spi_device_id nvt_ts_id[] = {
 MODULE_DEVICE_TABLE(spi, nvt_ts_id);
 
 #ifdef CONFIG_OF
-static struct of_device_id nvt_match_table[] = {
+static const struct of_device_id nvt_match_table[] = {
 	{ .compatible = "novatek,nt36532e-ts",},
 	{ .compatible = "novatek,NVT-ts-spi",},
 	{ },

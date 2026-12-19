@@ -26,6 +26,8 @@
 #include <linux/workqueue.h>
 #include <uapi/linux/nanosic_hinge.h>
 
+#include "hid-ids.h"
+
 #define WN8030_HEADER_ADDR 0x7FC0
 #define WN8030_CODE_ADDR 0x8000
 
@@ -62,6 +64,7 @@ struct nanosic_wn8030 {
 	bool suspended;
 	bool draining;
 	bool resume_waiting;
+	bool reloading;
 	bool irq_wake_enabled;
 	bool keyboard_attached;
 	bool userspace_angle_enabled;
@@ -206,12 +209,18 @@ static u8 hid_touchpad_descriptor[] = {
 	0x35, 0x00,        //   Physical Minimum (0)
 	0x45, 0x01,        //   Physical Maximum (1)
 	0x75, 0x01,        //   Report Size (1)
-	0x95, 0x02,        //   Report Count (2)
+	/*
+	 * A single clickpad button: the Win8 PTP class maps every button
+	 * usage to BTN_LEFT, so advertising two buttons makes the kernel
+	 * report BTN_LEFT without BTN_RIGHT and libinput flags the missing
+	 * right button.  One button marks the device as a clickpad and
+	 * libinput handles the right button in software.
+	 */
+	0x95, 0x01,        //   Report Count (1)
 	0x05, 0x09,        //   Usage Page (Button)
 	0x09, 0x01,        //   Usage (0x01)
-	0x09, 0x02,        //   Usage (0x02)
 	0x81, 0x02,        //   Input (Data,Var,Abs,No Wrap,Linear,Preferred State,No Null Position)
-	0x95, 0x06,        //   Report Count (6)
+	0x95, 0x07,        //   Report Count (7)
 	0x81, 0x01,        //   Input (Const,Array,Abs,No Wrap,Linear,Preferred State,No Null Position)
 	0x05, 0x0D,        //   Usage Page (Digitizer)
 	0x09, 0x22,        //   Usage (Finger)
@@ -657,8 +666,14 @@ static void nanosic_wn8030_add_touchpad_hid(struct nanosic_wn8030 *nanosic)
 	hid->ll_driver = &nanosic_wn8030_hid_ll_driver;
 	hid->bus = BUS_I2C;
 	hid->dev.parent = nanosic->dev;
-	hid->vendor = 0x15D9;
-	hid->product = 0x00A1;
+	hid->vendor = USB_VENDOR_ID_NANOSIC;
+	hid->product = USB_DEVICE_ID_NANOSIC_TOUCHPAD;
+	/*
+	 * Use initial_quirks rather than quirks because hid_add_device() and
+	 * hid_device_probe() overwrite hdev->quirks from hid_lookup_quirk(),
+	 * which preserves initial_quirks without adding a global quirk entry.
+	 */
+	hid->initial_quirks |= HID_QUIRK_NO_INIT_REPORTS;
 	sprintf(hid->name, "%s", "Xiaomi Touchpad");
 
 	if (hid_add_device(hid)) {
@@ -849,10 +864,14 @@ static irqreturn_t nanosic_wn8030_handler(int irq, void *data)
 		return IRQ_HANDLED;
 	}
 
-	if (READ_ONCE(nanosic->suspended))
+	if (READ_ONCE(nanosic->suspended) || READ_ONCE(nanosic->reloading))
 		return IRQ_HANDLED;
 
 	mutex_lock(&nanosic->io_lock);
+	if (READ_ONCE(nanosic->suspended) || READ_ONCE(nanosic->reloading)) {
+		mutex_unlock(&nanosic->io_lock);
+		return IRQ_HANDLED;
+	}
 	ret = regmap_bulk_read(nanosic->regmap, 0x4c, buf, sizeof(buf));
 	mutex_unlock(&nanosic->io_lock);
 	if (ret) {
@@ -1661,10 +1680,14 @@ static void nanosic_wn8030_reload_work(struct work_struct *work)
 		return;
 	}
 	ret = nanosic_wn8030_load_fw(nanosic);
+	if (!ret)
+		WRITE_ONCE(nanosic->reloading, false);
 	mutex_unlock(&nanosic->io_lock);
-	if (ret)
+	if (ret) {
 		dev_err(nanosic->dev, "failed to reload firmware after reset: %d\n",
 			ret);
+		return;
+	}
 
 	/* Wake up keyboard after MCU exits reset */
 	mutex_lock(&nanosic->conn_mutex);
@@ -1711,6 +1734,13 @@ static int nanosic_wn8030_resume(struct device *dev)
 		if (ret) {
 			dev_warn(dev, "timeout waiting for chip resume (%d). Resetting chip...\n",
 				 ret);
+			/*
+			 * Block threaded IRQ I2C reads while the MCU sits in
+			 * bootloader mode until reload_work finishes loading
+			 * firmware, without disturbing enable_irq/disable_irq
+			 * balance if suspend cancels reload_work early.
+			 */
+			WRITE_ONCE(nanosic->reloading, true);
 			mutex_lock(&nanosic->io_lock);
 			gpiod_set_value_cansleep(nanosic->reset_gpio, 1);
 			usleep_range(10000, 11000);

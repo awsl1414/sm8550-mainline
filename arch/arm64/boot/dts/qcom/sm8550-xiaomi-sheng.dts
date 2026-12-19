@@ -75,8 +75,12 @@
 	};
 
 	chosen {
-		/* Required for libcamera to allocate buffers when udmabuf is used. */
-		bootargs = "udmabuf.size_limit_mb=256";
+		/*
+		 * udmabuf is required for libcamera buffer allocation.  Force
+		 * suspend-to-idle: PSCI SYSTEM_SUSPEND (deep) returns
+		 * immediately on this firmware, while s2idle is reliable.
+		 */
+		bootargs = "udmabuf.size_limit_mb=256 mem_sleep_default=s2idle";
 	};
 
 	fingerprint_fpc {
@@ -1108,7 +1112,7 @@
 		clocks = <&camcc CAM_CC_MCLK4_CLK>;
 
 		orientation = <0>;
-		rotation = <0>;
+		rotation = <180>;
 
 		vddio-supply = <&vreg_l5m_1p8>;
 		dvdd-supply = <&vreg_l1m_1p2>;
@@ -1221,7 +1225,7 @@
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-wait = <0>;
 		cirrus,vpbr-rel-rate = <0>;
-		cirrus,vpbr-enable = <1>;
+		cirrus,vpbr-enable;
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
@@ -1242,7 +1246,7 @@
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-wait = <0>;
 		cirrus,vpbr-rel-rate = <0>;
-		cirrus,vpbr-enable = <1>;
+		cirrus,vpbr-enable;
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
@@ -1263,7 +1267,7 @@
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-wait = <0>;
 		cirrus,vpbr-rel-rate = <0>;
-		cirrus,vpbr-enable = <1>;
+		cirrus,vpbr-enable;
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
@@ -1289,7 +1293,7 @@
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-wait = <0>;
 		cirrus,vpbr-rel-rate = <0>;
-		cirrus,vpbr-enable = <1>;
+		cirrus,vpbr-enable;
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
@@ -1310,7 +1314,7 @@
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-wait = <0>;
 		cirrus,vpbr-rel-rate = <0>;
-		cirrus,vpbr-enable = <1>;
+		cirrus,vpbr-enable;
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
@@ -1331,7 +1335,7 @@
 		cirrus,vpbr-atk-rate = <0>;
 		cirrus,vpbr-wait = <0>;
 		cirrus,vpbr-rel-rate = <0>;
-		cirrus,vpbr-enable = <1>;
+		cirrus,vpbr-enable;
 		cirrus,gpio2-src-sel = <4>;
 		cirrus,asp-sdout-hiz = <3>;
 		cirrus,bst-ipk-ma = <4000>;
@@ -1473,10 +1477,21 @@
 
 &mdss_dsi1 {
 	vdda-supply = <&vreg_l3e_1p2>;
+	/*
+	 * DSI1 is the slave, its link is clocked by the PHY PLLs of DSI0.
+	 */
+	clocks = <&dispcc DISP_CC_MDSS_BYTE1_CLK>,
+		 <&dispcc DISP_CC_MDSS_BYTE1_INTF_CLK>,
+		 <&dispcc DISP_CC_MDSS_PCLK1_CLK>,
+		 <&dispcc DISP_CC_MDSS_ESC1_CLK>,
+		 <&dispcc DISP_CC_MDSS_AHB_CLK>,
+		 <&gcc GCC_DISP_HF_AXI_CLK>,
+		 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
+		 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
+		 <&dispcc DISP_CC_MDSS_BYTE1_CLK_SRC>,
+		 <&dispcc DISP_CC_MDSS_PCLK1_CLK_SRC>;
 	qcom,dual-dsi-mode;
 	qcom,sync-dual-dsi;
-	/* DSI1 is slave, so use DSI0 clocks */
-	assigned-clock-parents = <&mdss_dsi0_phy 0>, <&mdss_dsi0_phy 1>;
 	status = "okay";
 };
 

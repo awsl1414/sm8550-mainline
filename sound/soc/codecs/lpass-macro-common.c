@@ -130,7 +130,11 @@ int lpass_macro_system_resume(struct device *dev, struct lpass_macro *pds)
 		return ret;
 	}
 
-	return pm_runtime_force_resume(dev);
+	ret = pm_runtime_force_resume(dev);
+	if (ret)
+		lpass_macro_pds_suspend(pds);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(lpass_macro_system_resume);
 

@@ -929,7 +929,7 @@ void a8xx_recover(struct msm_gpu *gpu)
 	pm_runtime_put_sync(&gpu->pdev->dev);
 
 	if (!wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
-		DRM_DEV_ERROR(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
+		dev_err(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
 
 	dev_pm_genpd_remove_notifier(gmu->cxpd);
 
@@ -949,6 +949,8 @@ void a8xx_recover(struct msm_gpu *gpu)
 			"%s: hw_init failed during recovery: %d\n",
 			gpu->name, ret);
 		/* Keep hung set so the next stop forces a cold boot. */
+		a6xx_gpu->hung = true;
+		gmu->hung = true;
 	} else {
 		a6xx_gpu->hung = false;
 	}

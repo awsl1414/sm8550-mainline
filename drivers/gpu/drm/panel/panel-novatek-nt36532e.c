@@ -385,9 +385,13 @@ static int nt36532e_enable_gpio_rails(struct panel_info *pinfo)
 		if (ret) {
 			dev_err(pinfo->panel.dev, "failed to enable %s: %d\n",
 				pinfo->gpio_supplies[i].supply, ret);
-			while (i-- > 0)
-				if (pinfo->gpio_supplies[i].consumer)
+			while (i-- > 0) {
+				if (pinfo->gpio_supplies[i].consumer) {
 					regulator_disable(pinfo->gpio_supplies[i].consumer);
+					if (i > 0)
+						usleep_range(2000, 3000);
+				}
+			}
 			return ret;
 		}
 		usleep_range(delays_us[i], delays_us[i] + 1000);

@@ -1105,9 +1105,34 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 		}
 	}
 
+	/*
+	 * Count the frame and arm the completion before the hardware can
+	 * raise its vblank IRQ.  The IRQ handler runs
+	 * dpu_encoder_frame_done_callback() and queues the frame event work,
+	 * which decrements frame_pending and completes frame_done_comp.  If
+	 * the IRQ fires between kickoff and this setup, the completion is
+	 * reinitialised after it was already completed and the frame event
+	 * work sees a stale frame_pending count; dpu_crtc_disable() then
+	 * waits for a completion that will never come and reports "frame done
+	 * wait timed out" together with the encoder "timeout pending" error.
+	 */
+	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
+		/* acquire bandwidth and other resources */
+		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
+	} else {
+		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
+	}
+
+	reinit_completion(&dpu_crtc->frame_done_comp);
+
+	dpu_crtc->play_count++;
+
 	if (drm_crtc_in_clone_mode(crtc->state)) {
-		if (dpu_crtc_kickoff_clone_mode(crtc))
+		if (dpu_crtc_kickoff_clone_mode(crtc)) {
+			dpu_crtc->play_count--;
+			atomic_dec(&dpu_crtc->frame_pending);
 			goto end;
+		}
 	} else {
 		/*
 		 * Encoder will flush/start now, unless it has a tx pending.
@@ -1125,16 +1150,6 @@ void dpu_crtc_commit_kickoff(struct drm_crtc *crtc)
 			dpu_encoder_start_frame_done_timer(encoder);
 		}
 	}
-
-	if (atomic_inc_return(&dpu_crtc->frame_pending) == 1) {
-		/* acquire bandwidth and other resources */
-		DRM_DEBUG_ATOMIC("crtc%d first commit\n", crtc->base.id);
-	} else
-		DRM_DEBUG_ATOMIC("crtc%d commit\n", crtc->base.id);
-
-	dpu_crtc->play_count++;
-
-	reinit_completion(&dpu_crtc->frame_done_comp);
 
 end:
 	DPU_ATRACE_END("crtc_commit");
@@ -1425,8 +1440,15 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm || crtc_state->gamma_lut)
-		topology.num_dspp = topology.num_lm;
+	/*
+	 * Reserve the hardwired DSPP of each LM whenever possible so that
+	 * CTM and GAMMA_LUT can be updated without a full modeset.  Only when
+	 * color management is actually requested do we require every LM to
+	 * have a free DSPP; otherwise DSPP-less LMs (lm_4/lm_5 on SM8550)
+	 * remain usable for plain scanout.
+	 */
+	topology.num_dspp = topology.num_lm;
+	topology.dspp_required = crtc_state->ctm || crtc_state->gamma_lut;
 
 	return topology;
 }
@@ -1489,11 +1511,17 @@ static int dpu_crtc_assign_resources(struct drm_crtc *crtc,
 
 	for (i = 0; i < num_lm; i++) {
 		int ctl_idx = (i < num_ctl) ? i : (num_ctl-1);
+		int j;
 
 		cstate->mixers[i].hw_lm = to_dpu_hw_mixer(hw_lm[i]);
 		cstate->mixers[i].lm_ctl = to_dpu_hw_ctl(hw_ctl[ctl_idx]);
-		if (i < num_dspp)
-			cstate->mixers[i].hw_dspp = to_dpu_hw_dspp(hw_dspp[i]);
+
+		for (j = 0; j < num_dspp; j++) {
+			struct dpu_hw_dspp *dspp = to_dpu_hw_dspp(hw_dspp[j]);
+
+			if (dspp->idx == cstate->mixers[i].hw_lm->cap->dspp)
+				cstate->mixers[i].hw_dspp = dspp;
+		}
 	}
 
 	cstate->num_mixers = num_lm;
@@ -1554,10 +1582,9 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 	if (crtc_state->gamma_lut &&
 	    crtc_state->gamma_lut->length !=
 			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut)) {
-		dev_err(crtc->dev->dev,
-			"invalid gamma_lut length %zu, expected %zu\n",
-			crtc_state->gamma_lut->length,
-			DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
+		DRM_DEBUG_ATOMIC("invalid gamma_lut length %zu, expected %zu\n",
+				 crtc_state->gamma_lut->length,
+				 DPU_GAMMA_LUT_SIZE * sizeof(struct drm_color_lut));
 		return -EINVAL;
 	}
 
@@ -1569,6 +1596,19 @@ static int dpu_crtc_atomic_check(struct drm_crtc *crtc,
 		rc = dpu_crtc_assign_resources(crtc, crtc_state);
 		if (rc < 0)
 			return rc;
+	}
+
+	if (crtc_state->enable && (crtc_state->ctm || crtc_state->gamma_lut) &&
+	    cstate->num_mixers) {
+		int i;
+
+		for (i = 0; i < cstate->num_mixers; i++) {
+			if (cstate->mixers[i].hw_dspp)
+				continue;
+			DRM_DEBUG_ATOMIC("crtc%d mixer %d has no DSPP for color management\n",
+					 crtc->base.id, i);
+			return -EINVAL;
+		}
 	}
 
 	if (crtc_state->planes_changed || crtc_state->zpos_changed) {

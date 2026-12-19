@@ -57,7 +57,7 @@ jobs:
 
     steps:
       - name: Checkout kernel source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.branch }}
           fetch-depth: 0
@@ -90,22 +90,32 @@ jobs:
               ;;
           esac
           common=(build-essential flex bison bc libelf-dev libssl-dev libgmp-dev
-                  kmod cpio rsync dpkg-dev ccache zstd xz-utils libarchive-tools
-                  python3 git curl gnupg ca-certificates)
+                  kmod cpio rsync dpkg-dev ccache zstd xz-utils
+                  dwarves python3 git curl gnupg ca-certificates)
           sudo apt-get update -qq
           if [ "$n" -le 18 ]; then
             sudo apt-get install -y -qq "${common[@]}" "clang-$n" "lld-$n" "llvm-$n"
           else
             # Ubuntu 24.04 ships clang-18; newer LLVM comes from apt.llvm.org.
+            sudo install -d -m 0755 /etc/apt/keyrings
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-              | sudo gpg --dearmor --yes -o /etc/apt/trusted.gpg.d/llvm-snapshot.gpg
-            echo "deb [signed-by=/etc/apt/trusted.gpg.d/llvm-snapshot.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-$n main" \
+              | sudo gpg --dearmor --yes -o /etc/apt/keyrings/llvm-snapshot.gpg
+            echo "deb [signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-$n main" \
               | sudo tee "/etc/apt/sources.list.d/llvm-$n.list" >/dev/null
             sudo apt-get update -qq
             sudo apt-get install -y -qq "${common[@]}" "clang-$n" "lld-$n" "llvm-$n"
           fi
           "clang-$n" --version | head -n1
           "ld.lld-$n" --version | head -n1
+
+      - name: Restore ccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-${{ inputs.branch }}-${{ inputs.llvm_version }}-${{ steps.src.outputs.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-${{ inputs.branch }}-${{ inputs.llvm_version }}-
+            ccache-${{ runner.os }}-${{ inputs.branch }}-
 
       - name: Setup ccache
         env:
@@ -121,16 +131,9 @@ jobs:
           ccache --zero-stats
           "clang-$n" --version | head -n1
 
-      - name: Restore ccache
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/ccache
-          key: ccache-${{ runner.os }}-${{ inputs.branch }}-${{ inputs.llvm_version }}-${{ steps.src.outputs.sha }}
-          restore-keys: |
-            ccache-${{ runner.os }}-${{ inputs.branch }}-${{ inputs.llvm_version }}-
-            ccache-${{ runner.os }}-${{ inputs.branch }}-
-
       - name: Ensure stable release tag for version suffix
+        env:
+          VERSION: ${{ steps.src.outputs.version }}
         run: |
           set -euo pipefail
           # With CONFIG_LOCALVERSION_AUTO=y, scripts/setlocalversion only emits
@@ -139,8 +142,7 @@ jobs:
           # repository does not carry it. Do NOT pass --depth here: a shallow
           # fetch in a normal (non-shallow) clone marks the repository shallow
           # and cuts off history, which breaks the commit count.
-          version="${{ steps.src.outputs.version }}"
-          tag="v${version}"
+          tag="v${VERSION}"
           if git rev-parse -q --verify "refs/tags/${tag}^{tag}" >/dev/null; then
             echo "annotated tag ${tag} present"
             exit 0
@@ -157,10 +159,15 @@ jobs:
           LLVM_VERSION: ${{ inputs.llvm_version }}
         run: |
           set -euo pipefail
+          n="${LLVM_VERSION#-}"
           chmod +x scripts/release/build.sh
-          LLVM="-$LLVM_VERSION" scripts/release/build.sh
+          LLVM="-$n" scripts/release/build.sh
 
       - name: Verify artifacts
+        env:
+          SRC_SHA: ${{ steps.src.outputs.sha }}
+          BRANCH: ${{ inputs.branch }}
+          LLVM_VERSION: ${{ inputs.llvm_version }}
         run: |
           set -euo pipefail
           ( cd out && sha256sum -c SHA256SUMS )
@@ -179,10 +186,10 @@ jobs:
             echo ""
             echo "| Item | Value |"
             echo "|---|---|"
-            echo "| Kernel commit | \`${{ steps.src.outputs.sha }}\` |"
-            echo "| Branch | \`${{ inputs.branch }}\` |"
+            echo "| Kernel commit | \`${SRC_SHA}\` |"
+            echo "| Branch | \`${BRANCH}\` |"
             echo "| kernelrelease | \`${krel}\` |"
-            echo "| LLVM | \`${{ inputs.llvm_version }}\` |"
+            echo "| LLVM | \`${LLVM_VERSION}\` |"
             echo ""
             echo "| Artifact | Size |"
             echo "|---|---|"
@@ -193,7 +200,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sheng-kernel-${{ inputs.tag }}-${{ steps.src.outputs.short }}
           path: |
@@ -220,7 +227,11 @@ jobs:
         run: |
           set -euo pipefail
           body="$(mktemp)"
-          if [[ -n "$NOTES_FILE" && -f "$NOTES_FILE" ]]; then
+          if [[ -n "$NOTES_FILE" ]]; then
+            if [[ ! -f "$NOTES_FILE" ]]; then
+              echo "::error::notes_file not found: $NOTES_FILE"
+              exit 1
+            fi
             cat "$NOTES_FILE" > "$body"
             printf '\n\n**Full Changelog**: https://github.com/%s/commits/%s\n' \
               "$GITHUB_REPOSITORY" "$TAG" >> "$body"
@@ -244,13 +255,25 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release ${TAG} already exists; uploading assets"
             gh release upload "$TAG" "${assets[@]}" --clobber
-            gh release edit "$TAG" --title "$title" --notes-file "$body"
-            [[ "$DRAFT" == "true" ]] && gh release edit "$TAG" --draft
-            [[ "$MAKE_LATEST" == "true" ]] && gh release edit "$TAG" --latest
+            edit_args=(--title "$title" --notes-file "$body")
+            if [[ "$DRAFT" == "true" ]]; then
+              edit_args+=(--draft=true)
+            else
+              edit_args+=(--draft=false)
+              if [[ "$MAKE_LATEST" == "true" ]]; then
+                edit_args+=(--latest=true)
+              else
+                edit_args+=(--latest=false)
+              fi
+            fi
+            gh release edit "$TAG" "${edit_args[@]}"
           else
             args=(--target "$TARGET_SHA" --title "$title" --notes-file "$body")
-            [[ "$DRAFT" == "true" ]] && args+=(--draft)
-            [[ "$MAKE_LATEST" == "true" && "$DRAFT" != "true" ]] && args+=(--latest)
+            if [[ "$DRAFT" == "true" ]]; then
+              args+=(--draft)
+            elif [[ "$MAKE_LATEST" == "true" ]]; then
+              args+=(--latest)
+            fi
             gh release create "$TAG" "${args[@]}" "${assets[@]}"
           fi
 

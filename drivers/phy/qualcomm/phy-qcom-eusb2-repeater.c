@@ -253,7 +253,7 @@ static int eusb2_repeater_exit(struct phy *phy)
  * re-apply the init table on resume; the repeater is only needed for USB
  * transfer and loses all state when it is powered down.
  */
-static int __maybe_unused eusb2_repeater_suspend_late(struct device *dev)
+static int eusb2_repeater_suspend_late(struct device *dev)
 {
 	struct eusb2_repeater *rptr = dev_get_drvdata(dev);
 
@@ -263,7 +263,7 @@ static int __maybe_unused eusb2_repeater_suspend_late(struct device *dev)
 	return regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
 }
 
-static int __maybe_unused eusb2_repeater_resume_early(struct device *dev)
+static int eusb2_repeater_resume_early(struct device *dev)
 {
 	struct eusb2_repeater *rptr = dev_get_drvdata(dev);
 	int ret;
@@ -278,8 +278,10 @@ static int __maybe_unused eusb2_repeater_resume_early(struct device *dev)
 	usleep_range(1000, 1100);
 
 	ret = eusb2_repeater_apply_tuning(rptr);
-	if (ret)
+	if (ret) {
+		regulator_bulk_disable(rptr->cfg->num_vregs, rptr->vregs);
 		return ret;
+	}
 
 	if (rptr->mode == PHY_MODE_USB_HOST || rptr->mode == PHY_MODE_USB_DEVICE)
 		return eusb2_repeater_set_mode(rptr->phy, rptr->mode, 0);
@@ -288,8 +290,8 @@ static int __maybe_unused eusb2_repeater_resume_early(struct device *dev)
 }
 
 static const struct dev_pm_ops eusb2_repeater_pm_ops = {
-	SET_LATE_SYSTEM_SLEEP_PM_OPS(eusb2_repeater_suspend_late,
-				     eusb2_repeater_resume_early)
+	LATE_SYSTEM_SLEEP_PM_OPS(eusb2_repeater_suspend_late,
+				 eusb2_repeater_resume_early)
 };
 
 static const struct phy_ops eusb2_repeater_ops = {
@@ -400,7 +402,7 @@ static struct platform_driver eusb2_repeater_driver = {
 	.driver = {
 		.name	= "qcom-eusb2-repeater",
 		.of_match_table = eusb2_repeater_of_match_table,
-		.pm	= &eusb2_repeater_pm_ops,
+		.pm	= pm_sleep_ptr(&eusb2_repeater_pm_ops),
 	},
 };
 
