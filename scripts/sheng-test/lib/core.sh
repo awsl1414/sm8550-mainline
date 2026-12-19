@@ -101,7 +101,7 @@ fail() {
 	printf 'FAIL %s: %s\n' "$name" "$reason"
 	if [ -n "$snippet" ] && declare -F sheng_diag_record_failure >/dev/null 2>&1; then
 		diag_file="$(sheng_diag_record_failure "$MOD_ID" "$name" "$reason" "$snippet")"
-		printf '%s\n' "$snippet" | head -n 6 | sed 's/^/  | /'
+		sed -n '1,6s/^/  | /p' <<< "$snippet"
 		if [ -n "$diag_file" ]; then
 			printf '  | [diag saved: %s]\n' "$diag_file"
 		fi
@@ -128,7 +128,7 @@ warn() {
 	printf 'WARN %s: %s\n' "$name" "$reason"
 	if [ -n "$snippet" ] && declare -F sheng_diag_record_failure >/dev/null 2>&1; then
 		diag_file="$(sheng_diag_record_failure "$MOD_ID" "$name" "$reason" "$snippet")"
-		printf '%s\n' "$snippet" | head -n 6 | sed 's/^/  | /'
+		sed -n '1,6s/^/  | /p' <<< "$snippet"
 	fi
 	_sheng_emit_result "WARN" "$name" "$reason" "$diag_file" 0
 }

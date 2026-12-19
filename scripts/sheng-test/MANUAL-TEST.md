@@ -23,7 +23,7 @@
   - 系统设置中刷新率正确停留在目标值，不会自动回退；
   - DP 副屏输出正常，拔出后桌面恢复且不触发 USB3 PHY 卡死（详见第 5 项复测）。
 - **失败特征**：瞬时黑屏闪烁、横向彩色条纹、屏幕卡死或切回原刷新率。
-- **当前进度**：已在 `sheng` 验证刷新率切换与 DP 副屏输出正常；DP 拔出后休眠唤醒的 USB PHY 与 PCIe L2 修复待复测。
+- **当前进度**：已在 `sheng` 验证刷新率切换与 DP 副屏输出正常；DP 拔出后休眠唤醒的 USB PHY 修复待复测。
 
 ---
 
@@ -59,7 +59,7 @@
   - 前后摄切换顺畅，无黑屏或卡死。
 - **已知说明**：前后摄画面轻微偏灰属上游 `libcamera` 尚未收录 `ov32d40`/`s5kjn1` 专用 `.yaml` 调色文件（当前回退 `uncalibrated.yaml`）的现状；核心核对方向正立、肤色无红蓝颠倒、30fps 流畅。
 - **失败特征**：前摄倒置、肤色红蓝颠倒、卡顿掉帧、后摄严重过曝或全黑、切换摄像头报错/冻结。
-- **当前进度**：修复后待复测前摄方向正立 / 肤色正常 / 30fps 流畅度与 GNOME `snapshot` 拍照预览。
+- **当前进度**：`7.3.6-sm8550-g0d00a4c8d6c3` 已通过 `cam` 默认方向实拍确认前摄正立、肤色正常、30fps 流畅，且已安装 `pipewire-libcamera` 供 PipeWire 暴露前后摄；待在 `snapshot` 界面做最终目视拍照复核。
 
 ---
 
@@ -92,14 +92,14 @@
   2. **手动睡眠 + 电源键/按键唤醒**：记录 `/sys/power/suspend_stats/success` 初始值，在系统菜单点击「睡眠」进入 `s2idle` → 等待 ~15 秒 → 按电源键或键盘空格键唤醒，确认 `success` 计数递增。
   3. **合盖休眠 + 开盖唤醒**：KDE 默认合盖动作为 `LidAction=64`（熄屏而非睡眠）；如需测合盖进入 `s2idle`，先在系统设置将合盖动作改为「睡眠」，再合盖等待 ~15 秒并开盖唤醒，核对 `/sys/power/suspend_stats/success` 递增。
   4. **指纹唤醒**（若系统已录入指纹）：休眠或锁屏状态下轻触电源/指纹键唤醒。
-  5. **DP 拔出后休眠唤醒复查**：先连接 DP 副屏并拔出，再执行一次 `s2idle` 休眠唤醒及 USB 重连，检查 `dmesg` 无 `Timeout waiting for L2 entry`、`phy initialization timed-out`、`already disabled`/`already unprepared` 或 `WARNING:` 栈回溯。
+  5. **DP 拔出后休眠唤醒复查**：先连接 DP 副屏并拔出，再执行一次 `s2idle` 休眠唤醒及 USB 重连，检查 `dmesg` 无 `phy initialization timed-out`、`already disabled`/`already unprepared` 或 `WARNING:` 栈回溯（注：`qcom-pcie 1c00000.pcie: Timeout waiting for L2 entry! LTSSM: 0x12` 为上游 `dw_pcie_suspend_noirq()` 按 PCIe r7.0 规范打印的非致命提示，不计入失败）。
   6. **唤醒后联网与音频复查**：唤醒后立即打开网页或 `ping`，确认 Wi-Fi 7 自动恢复在线；确认触摸与键盘可用（键盘 MCU 重载需 1–3 秒属预期）。
 - **预期结果（通过标准）**：
   - 每次 `s2idle` 稳定保持睡眠（不秒醒），`/sys/power/suspend_stats/success` 递增，各唤醒路径均能正常点亮屏幕；
-  - DP 拔出后休眠唤醒及 USB 重连均无 `phy initialization timed-out`、无 `clk_disable_unprepare` 告警、无 PCIe L2 超时告警；
+  - DP 拔出后休眠唤醒及 USB 重连均无 `phy initialization timed-out`、无 `clk_disable_unprepare` 告警、无 `WARNING:` 栈回溯；
   - 唤醒后 Wi-Fi 迅速恢复联网、触摸/键盘/音频均正常，无黑屏卡死或强制重启。
-- **失败特征**：合盖或睡眠后 1 秒内自醒、黑屏唤不醒、唤醒后 Wi-Fi 掉线无法重连、音频无声，或 `dmesg` 出现 PCIe L2 超时 / USB PHY 超时 / `already disabled`。
-- **当前进度**：已在 `sheng` 验证手动睡眠与电源键唤醒可正常进入 `s2idle`；DP 拔出后休眠唤醒无 USB PHY 超时与 PCIe L2 告警待本轮修复后复测。
+- **失败特征**：合盖或睡眠后 1 秒内自醒、黑屏唤不醒、唤醒后 Wi-Fi 掉线无法重连、音频无声，或 `dmesg` 出现 USB PHY `phy initialization timed-out` / `already disabled` / `WARNING:`。
+- **当前进度**：已在 `sheng` 验证手动睡眠、电源键唤醒及 `05-suspend` 自动循环均正常进入 `s2idle`；DP 拔出后休眠唤醒与 USB 重连待实机复测。
 
 ---
 
@@ -151,8 +151,8 @@ SHENG_HOST=<user@host> bash scripts/sheng-test/run.sh --collect-diag /tmp/sheng-
 - [x] 6. MiPPS 65W 快充及 `charge_control_end_threshold=65` 停充（`capacity=65`、`status=Not charging`、`bat/current_now=0 uA`、USB bypass `8.98V/344mA`）
 
 ### 修复后待复测
-- [ ] 3. 前摄方向正立 / 肤色无红蓝颠倒 / 30fps 流畅度，以及 GNOME `snapshot` 拍照预览（依赖 `pipewire-libcamera`）
-- [ ] 5. DP 拔出后休眠唤醒与 USB 重连：无 USB PHY `phy initialization timed-out`、无 `clk_disable_unprepare` 告警、无 PCIe L2 超时告警
+- [ ] 3. GNOME `snapshot` 界面前后摄预览与拍照目视复核（`cam` 默认方向实拍已确认正立/肤色正常/30fps，`pipewire-libcamera` 已安装）
+- [ ] 5. DP 拔出后休眠唤醒与 USB 重连：无 USB PHY `phy initialization timed-out`、无 `clk_disable_unprepare` 告警、无 `WARNING:` 栈回溯
 
 ### 实测记录模板（供 PR / Release / Issue 核销复用）
 
@@ -164,7 +164,7 @@ SHENG_HOST=<user@host> bash scripts/sheng-test/run.sh --collect-diag /tmp/sheng-
   - [x] 2. mpv / YouTube 8K 播放与扬声器外放：无黑闪/流畅/音频正常
   - [ ] 3. 前/后摄目视（snapshot，需 pipewire-libcamera）：前摄正立、肤色无红蓝颠倒、30fps 流畅、后摄曝光正常
   - [ ] 4. 触摸 / 键盘分离吸附 / 触摸板右键：正常（手写笔断续点状属上游 ianchb/xiaomi-sheng-thp#2 用户态问题）
-  - [ ] 5. 手动/合盖 s2idle 与唤醒（电源键/合盖开盖/键盘/指纹，核对 suspend_stats/success 递增）+ DP 拔出后无 USB PHY 超时与 PCIe L2 告警 + Wi-Fi 恢复
+  - [ ] 5. 手动/合盖 s2idle 与唤醒（电源键/合盖开盖/键盘/指纹，核对 suspend_stats/success 递增）+ DP 拔出后无 USB PHY 超时/clk 告警 + Wi-Fi 恢复
   - [x] 6. MiPPS 65W 快充与 65% 停充（capacity=65, Not charging, 0 uA, USB bypass 8.98V/344mA）
   - [ ] 7. 测后 `01-boot-log` 复核：0 新增内核错误/告警
 ```

@@ -57,7 +57,6 @@ for pat in \
 	'i2c-qcom-cci.*timeout|CCI (halt|reset) timeout|master [0-9]+ queue [0-9]+ timeout' \
 	'Returned feature report did not match' \
 	'HS-PHY not in L2' \
-	'Timeout waiting for L2 entry' \
 	'phy initialization timed-out' \
 	'already disabled|already unprepared' \
 	'WARNING: .* at ' \

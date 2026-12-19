@@ -68,8 +68,9 @@ cam_count="$(printf '%s\n' "$cam_list" | grep -Ec 'Internal .* camera' || true)"
 check_eq "libcamera enumerates 3 cameras" "${cam_count:-0}" "3" "$cam_list"
 
 gst="$(sheng_exec 'timeout 15 gst-device-monitor-1.0 Video/Source 2>/dev/null' 2>/dev/null || true)"
-check_contains_fixed "GStreamer sees s5kjn1" "$gst" "api.libcamera.Model = s5kjn1"
-check_contains_fixed "GStreamer sees ov32d40" "$gst" "api.libcamera.Model = ov32d40"
+check_contains_fixed "GStreamer uses PipeWire libcamera" "$gst" "device.api = libcamera"
+check_contains_fixed "GStreamer sees s5kjn1" "$gst" "device.product.name = s5kjn1"
+check_contains_fixed "GStreamer sees ov32d40" "$gst" "device.product.name = ov32d40"
 check_absent_fixed "no raw qcom-camss v4l2 devices" "$gst" "device.product.name = Qualcomm Camera Subsystem"
 
 # Dynamic lookup with strict failure when unresolved (no hardcoded ID fallback).

@@ -222,9 +222,9 @@ CAMS
 	*"cam -c '3' -p"*) echo "Property: Rotation = 0" ;;
 	*"gst-device-monitor"*)
 		if [ "$cam_mode" = "missing" ]; then
-			echo "api.libcamera.Model = s5kjn1"
+			printf "device.api = libcamera\ndevice.product.name = s5kjn1\n"
 		else
-			printf "api.libcamera.Model = s5kjn1\napi.libcamera.Model = ov32d40\n"
+			printf "device.api = libcamera\ndevice.product.name = s5kjn1\ndevice.product.name = ov32d40\n"
 		fi
 		;;
 	*"--get-subdev-fmt"*)
