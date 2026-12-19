@@ -128,14 +128,14 @@ fi
 # In full/stress profiles, inspect available refresh rates and optionally cycle
 # through a secondary mode while watching for clk-rcg2 WARN regressions.
 if sheng_profile_is "full" || sheng_profile_is "stress"; then
-	kscreen_out="$(sheng_exec_session 'command -v kscreen-doctor >/dev/null 2>&1 && kscreen-doctor -o || echo __NO_KSCREEN__' 2>/dev/null || true)"
+	kscreen_out="$(sheng_exec_session 'command -v kscreen-doctor >/dev/null 2>&1 && kscreen-doctor -o || echo __NO_KSCREEN__' 2>/dev/null | sed $'s/\033\\[[0-9;]*m//g' || true)"
 	if [ "$kscreen_out" = "__NO_KSCREEN__" ] || [ -z "$kscreen_out" ]; then
 		skip "refresh rate modes check" "kscreen-doctor unavailable or no Wayland session"
 	else
 		check_matches_ere "kscreen-doctor reports DSI output" "$kscreen_out" 'DSI-'
 		modes_line="$(printf '%s\n' "$kscreen_out" | grep -m1 'Modes:' || true)"
 		if [ -n "$modes_line" ]; then
-			pass "refresh rate modes reported" "$(printf '%s' "$modes_line" | tr -s ' ' | cut -c1-120)"
+			pass "refresh rate modes reported" "$(printf '%s' "$modes_line" | tr '\t' ' ' | tr -s ' ' | cut -c1-120)"
 		else
 			warn "refresh rate modes reported" "no Modes line in kscreen-doctor output" "$kscreen_out"
 		fi
@@ -167,7 +167,7 @@ if sheng_profile_is "full" || sheng_profile_is "stress"; then
 					}
 				}
 				END { if (out != "" && cur != "" && alt != "") printf "%s %s %s\n", out, cur, alt }
-			' | sed 's/\x1b\[[0-9;]*m//g')"
+			')"
 
 			if [ -z "$switch_info" ]; then
 				skip "refresh rate switch test" "only one mode at current resolution"
