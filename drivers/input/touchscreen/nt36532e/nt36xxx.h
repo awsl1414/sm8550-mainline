@@ -98,6 +98,7 @@ struct regulator;
 struct nvt_ts_data {
 	struct spi_device *client;
 	struct delayed_work nvt_fwu_work;
+	struct completion boot_fw_done;
 	int ic_state;
 	bool dev_pm_suspend;
 	struct completion dev_pm_suspend_completion;
@@ -143,6 +144,8 @@ struct nvt_ts_data {
 	int power_supply_status;
 	bool power_supply_registered;
 	bool panel_on;
+	bool panel_follower_registered;
+	bool driver_ready;
 	struct mutex thp_lock; /* protects the frame buffer and stream FIFO */
 	u8 *thp_frame;
 	bool thp_capture_enabled;
