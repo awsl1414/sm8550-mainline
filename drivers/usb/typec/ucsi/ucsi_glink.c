@@ -323,11 +323,36 @@ static void pmic_glink_ucsi_register(struct work_struct *work)
 
 	if (!ucsi->ucsi_registered && pd_running) {
 		ucsi_register(ucsi->ucsi);
-		ucsi->ucsi_registered = true;
+		WRITE_ONCE(ucsi->ucsi_registered, true);
 	} else if (ucsi->ucsi_registered && !pd_running) {
 		ucsi_unregister(ucsi->ucsi);
-		ucsi->ucsi_registered = false;
+		WRITE_ONCE(ucsi->ucsi_registered, false);
 	}
+}
+
+static bool pmic_glink_ucsi_is_wakeup_event(const void *data, size_t len,
+					    void *priv)
+{
+	const struct ucsi_notify_ind_msg *msg = data;
+	struct pmic_glink_ucsi *ucsi = priv;
+
+	if (!READ_ONCE(ucsi->ucsi_registered))
+		return false;
+
+	if (len < sizeof(msg->hdr) ||
+	    le32_to_cpu(msg->hdr.opcode) != UC_UCSI_USBC_NOTIFY_IND)
+		return false;
+
+	/*
+	 * Only wake for UCSI notifications targeting the UCSI receiver;
+	 * unrelated traffic sharing PMIC_GLINK_OWNER_USBC stays deferred
+	 * until resume.
+	 */
+	if (len >= offsetofend(struct ucsi_notify_ind_msg, receiver) &&
+	    msg->receiver != UC_NOTIFY_RECEIVER_UCSI)
+		return false;
+
+	return true;
 }
 
 static void pmic_glink_ucsi_callback(const void *data, size_t len, void *priv)
@@ -457,13 +482,9 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 	}
 
 	/*
-	 * UCSI notifications carry cable attach/detach, PD state changes and
-	 * connector updates.  Mark the auxiliary device wakeup capable so
-	 * pmic_glink reports them as hard wakeups and delivers them
-	 * immediately over system sleep.  No filter is installed, so every
-	 * UCSI notification is a wakeup event; this changes the default for
-	 * all pmic_glink platforms, and userspace can still disable it via
-	 * /sys/.../power/wakeup.
+	 * Wake on UCSI connector notifications (cable attach/detach, PD state
+	 * changes) while filtering out unrelated messages sharing
+	 * PMIC_GLINK_OWNER_USBC so they remain deferred over system sleep.
 	 */
 	ret = devm_device_init_wakeup(dev);
 	if (ret)
@@ -476,6 +497,8 @@ static int pmic_glink_ucsi_probe(struct auxiliary_device *adev,
 	if (IS_ERR(ucsi->client))
 		return PTR_ERR(ucsi->client);
 
+	pmic_glink_client_set_wakeup_filter(ucsi->client,
+					    pmic_glink_ucsi_is_wakeup_event);
 	pmic_glink_client_register(ucsi->client);
 
 	return 0;
@@ -491,7 +514,7 @@ static void pmic_glink_ucsi_remove(struct auxiliary_device *adev)
 
 	/* register_work may have unregistered the instance already */
 	if (ucsi->ucsi_registered) {
-		ucsi->ucsi_registered = false;
+		WRITE_ONCE(ucsi->ucsi_registered, false);
 		ucsi_unregister(ucsi->ucsi);
 	}
 }
