@@ -23,7 +23,7 @@ on:
       branch:
         description: 'Kernel branch to build'
         required: true
-        default: 'sheng-7.3.6'
+        default: 'sheng-7.3.7'
         type: string
       llvm_version:
         description: 'LLVM major version (e.g. 23; installed from apt.llvm.org for >= 19)'
