@@ -44,6 +44,18 @@
 /* Most likely not actual test pattern reg */
 #define OV32D40_REG_TEST_PATTERN	CCI_REG8(0x4308)
 
+/*
+ * Timing control 20/21 carry the vertical/horizontal flip bits (bit 2 of
+ * each register).  The init table programs 0x3820 = 0x06 and 0x3821 = 0x12,
+ * which is the sensor module's default orientation; the flip controls are
+ * defined relative to that default, so setting a control to 1 toggles the
+ * corresponding bit instead of forcing a fixed polarity.  The other bits
+ * of those registers are preserved with cci_update_bits().
+ */
+#define OV32D40_REG_TIMING_CTRL_20	CCI_REG8(0x3820)
+#define OV32D40_REG_TIMING_CTRL_21	CCI_REG8(0x3821)
+#define OV32D40_TIMING_CTRL_FLIP	BIT(2)
+
 #define OV32D40_NATIVE_WIDTH		6592U
 #define OV32D40_NATIVE_HEIGHT		4960U
 #define OV32D40_PIXEL_ARRAY_LEFT	32U
@@ -99,6 +111,8 @@ struct ov32d40 {
 	struct v4l2_ctrl *vblank;
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
+	struct v4l2_ctrl *hflip;
+	struct v4l2_ctrl *vflip;
 
 	const struct ov32d40_mode *cur_mode;
 };
@@ -1310,14 +1324,31 @@ unlock_and_return:
 	return ret;
 }
 
+static const u32 ov32d40_mbus_formats[] = {
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+};
+
+static u32 ov32d40_get_format_code(struct ov32d40 *ov32d40)
+{
+	unsigned int index = (ov32d40->vflip->val ? 2 : 0) |
+			     (ov32d40->hflip->val ? 1 : 0);
+
+	return ov32d40_mbus_formats[index];
+}
+
 static int ov32d40_enum_mbus_code(struct v4l2_subdev *sd,
 				  struct v4l2_subdev_state *sd_state,
 				  struct v4l2_subdev_mbus_code_enum *code)
 {
+	struct ov32d40 *ov32d40 = to_ov32d40(sd);
+
 	if (code->index != 0)
 		return -EINVAL;
 
-	code->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	code->code = ov32d40_get_format_code(ov32d40);
 
 	return 0;
 }
@@ -1337,12 +1368,13 @@ static int ov32d40_enum_frame_sizes(struct v4l2_subdev *sd,
 	return 0;
 }
 
-static void ov32d40_fill_fmt(const struct ov32d40_mode *mode,
+static void ov32d40_fill_fmt(struct ov32d40 *ov32d40,
+			     const struct ov32d40_mode *mode,
 			     struct v4l2_mbus_framefmt *fmt)
 {
 	fmt->width = mode->width;
 	fmt->height = mode->height;
-	fmt->code = MEDIA_BUS_FMT_SBGGR10_1X10;
+	fmt->code = ov32d40_get_format_code(ov32d40);
 	fmt->field = V4L2_FIELD_NONE;
 }
 
@@ -1357,7 +1389,7 @@ static int ov32d40_get_fmt(struct v4l2_subdev *sd,
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		fmt->format = *v4l2_subdev_state_get_format(sd_state, fmt->pad);
 	else
-		ov32d40_fill_fmt(ov32d40->cur_mode, &fmt->format);
+		ov32d40_fill_fmt(ov32d40, ov32d40->cur_mode, &fmt->format);
 
 	mutex_unlock(&ov32d40->mutex);
 
@@ -1386,7 +1418,7 @@ static int ov32d40_set_fmt(struct v4l2_subdev *sd,
 		goto out_unlock;
 	}
 
-	ov32d40_fill_fmt(mode, &fmt->format);
+	ov32d40_fill_fmt(ov32d40, mode, &fmt->format);
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		*v4l2_subdev_state_get_format(sd_state, 0) = fmt->format;
@@ -1505,6 +1537,28 @@ static int ov32d40_set_ctrl(struct v4l2_ctrl *ctrl)
 			cci_write(ov32d40->regmap, CCI_REG8(0x3019), 0xd2, NULL);
 		ret = cci_write(ov32d40->regmap, OV32D40_REG_TEST_PATTERN, ctrl->val, NULL);
 		break;
+	case V4L2_CID_HFLIP:
+		/*
+		 * Init state has the bit clear (0x3821 = 0x12); toggling it
+		 * mirrors horizontally relative to the default orientation.
+		 */
+		ret = cci_update_bits(ov32d40->regmap,
+				      OV32D40_REG_TIMING_CTRL_21,
+				      OV32D40_TIMING_CTRL_FLIP,
+				      ctrl->val ? OV32D40_TIMING_CTRL_FLIP : 0,
+				      NULL);
+		break;
+	case V4L2_CID_VFLIP:
+		/*
+		 * Init state has the bit set (0x3820 = 0x06); clearing it
+		 * flips vertically relative to the default orientation.
+		 */
+		ret = cci_update_bits(ov32d40->regmap,
+				      OV32D40_REG_TIMING_CTRL_20,
+				      OV32D40_TIMING_CTRL_FLIP,
+				      ctrl->val ? 0 : OV32D40_TIMING_CTRL_FLIP,
+				      NULL);
+		break;
 	default:
 		ret = -EINVAL;
 		break;
@@ -1599,6 +1653,16 @@ static int ov32d40_initialize_controls(struct ov32d40 *ov32d40)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(ov32d40_test_pattern_menu) - 1,
 				     0, 0, ov32d40_test_pattern_menu);
+
+	ov32d40->hflip = v4l2_ctrl_new_std(handler, &ov32d40_ctrl_ops,
+					   V4L2_CID_HFLIP, 0, 1, 1, 0);
+	if (ov32d40->hflip)
+		ov32d40->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+
+	ov32d40->vflip = v4l2_ctrl_new_std(handler, &ov32d40_ctrl_ops,
+					   V4L2_CID_VFLIP, 0, 1, 1, 0);
+	if (ov32d40->vflip)
+		ov32d40->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
 	if (handler->error) {
 		ret = handler->error;

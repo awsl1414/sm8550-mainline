@@ -48,6 +48,10 @@
 
 #define S5KJN1_REG_TEST_PATTERN		CCI_REG16(0x0600)
 
+#define S5KJN1_REG_ORIENTATION		CCI_REG8(0x0101)
+#define S5KJN1_VFLIP			BIT(1)
+#define S5KJN1_HFLIP			BIT(0)
+
 #define S5KJN1_NATIVE_WIDTH		8192U
 #define S5KJN1_NATIVE_HEIGHT		6176U
 #define S5KJN1_PIXEL_ARRAY_LEFT		16U
@@ -106,6 +110,8 @@ struct s5kjn1 {
 	struct v4l2_ctrl *hblank;
 	struct v4l2_ctrl *exposure;
 	struct v4l2_ctrl *again;
+	struct v4l2_ctrl *hflip;
+	struct v4l2_ctrl *vflip;
 
 	const struct s5kjn1_mode *cur_mode;
 };
@@ -1515,14 +1521,31 @@ unlock_and_return:
 	return ret;
 }
 
+static const u32 s5kjn1_mbus_formats[] = {
+	MEDIA_BUS_FMT_SGRBG10_1X10,
+	MEDIA_BUS_FMT_SRGGB10_1X10,
+	MEDIA_BUS_FMT_SBGGR10_1X10,
+	MEDIA_BUS_FMT_SGBRG10_1X10,
+};
+
+static u32 s5kjn1_get_format_code(struct s5kjn1 *s5kjn1)
+{
+	unsigned int index = (s5kjn1->vflip->val ? 2 : 0) |
+			     (s5kjn1->hflip->val ? 1 : 0);
+
+	return s5kjn1_mbus_formats[index];
+}
+
 static int s5kjn1_enum_mbus_code(struct v4l2_subdev *sd,
 				 struct v4l2_subdev_state *sd_state,
 				 struct v4l2_subdev_mbus_code_enum *code)
 {
+	struct s5kjn1 *s5kjn1 = to_s5kjn1(sd);
+
 	if (code->index != 0)
 		return -EINVAL;
 
-	code->code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	code->code = s5kjn1_get_format_code(s5kjn1);
 
 	return 0;
 }
@@ -1542,12 +1565,13 @@ static int s5kjn1_enum_frame_sizes(struct v4l2_subdev *sd,
 	return 0;
 }
 
-static void s5kjn1_fill_fmt(const struct s5kjn1_mode *mode,
+static void s5kjn1_fill_fmt(struct s5kjn1 *s5kjn1,
+			    const struct s5kjn1_mode *mode,
 			    struct v4l2_mbus_framefmt *fmt)
 {
 	fmt->width = mode->width;
 	fmt->height = mode->height;
-	fmt->code = MEDIA_BUS_FMT_SGRBG10_1X10;
+	fmt->code = s5kjn1_get_format_code(s5kjn1);
 	fmt->field = V4L2_FIELD_NONE;
 }
 
@@ -1562,7 +1586,7 @@ static int s5kjn1_get_fmt(struct v4l2_subdev *sd,
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		fmt->format = *v4l2_subdev_state_get_format(sd_state, fmt->pad);
 	else
-		s5kjn1_fill_fmt(s5kjn1->cur_mode, &fmt->format);
+		s5kjn1_fill_fmt(s5kjn1, s5kjn1->cur_mode, &fmt->format);
 
 	mutex_unlock(&s5kjn1->mutex);
 
@@ -1591,7 +1615,7 @@ static int s5kjn1_set_fmt(struct v4l2_subdev *sd,
 		goto out_unlock;
 	}
 
-	s5kjn1_fill_fmt(mode, &fmt->format);
+	s5kjn1_fill_fmt(s5kjn1, mode, &fmt->format);
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY) {
 		*v4l2_subdev_state_get_format(sd_state, 0) = fmt->format;
@@ -1708,6 +1732,12 @@ static int s5kjn1_set_ctrl(struct v4l2_ctrl *ctrl)
 		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_FRAME_LENGTH,
 				s5kjn1->cur_mode->height + ctrl->val, NULL);
 		break;
+	case V4L2_CID_HFLIP:
+	case V4L2_CID_VFLIP:
+		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_ORIENTATION,
+				(s5kjn1->vflip->val ? S5KJN1_VFLIP : 0) |
+				(s5kjn1->hflip->val ? S5KJN1_HFLIP : 0), NULL);
+		break;
 	case V4L2_CID_TEST_PATTERN:
 		ret = cci_write(s5kjn1->regmap, S5KJN1_REG_TEST_PATTERN, ctrl->val, NULL);
 		break;
@@ -1764,7 +1794,7 @@ static int s5kjn1_initialize_controls(struct s5kjn1 *s5kjn1)
 
 	handler = &s5kjn1->ctrl_handler;
 	mode = s5kjn1->cur_mode;
-	ret = v4l2_ctrl_handler_init(handler, 7);
+	ret = v4l2_ctrl_handler_init(handler, 9);
 	if (ret)
 		return ret;
 
@@ -1804,6 +1834,16 @@ static int s5kjn1_initialize_controls(struct s5kjn1 *s5kjn1)
 				     V4L2_CID_TEST_PATTERN,
 				     ARRAY_SIZE(s5kjn1_test_pattern_menu) - 1,
 				     0, 0, s5kjn1_test_pattern_menu);
+
+	s5kjn1->hflip = v4l2_ctrl_new_std(handler, &s5kjn1_ctrl_ops,
+					  V4L2_CID_HFLIP, 0, 1, 1, 0);
+	if (s5kjn1->hflip)
+		s5kjn1->hflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
+
+	s5kjn1->vflip = v4l2_ctrl_new_std(handler, &s5kjn1_ctrl_ops,
+					  V4L2_CID_VFLIP, 0, 1, 1, 0);
+	if (s5kjn1->vflip)
+		s5kjn1->vflip->flags |= V4L2_CTRL_FLAG_MODIFY_LAYOUT;
 
 	if (handler->error) {
 		ret = handler->error;
