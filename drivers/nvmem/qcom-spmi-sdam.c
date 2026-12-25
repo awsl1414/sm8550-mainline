@@ -4,6 +4,7 @@
  */
 
 #include <linux/device.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/nvmem-provider.h>
@@ -16,6 +17,7 @@
 #define SDAM_SIZE			0x44
 #define SDAM_PBS_TRIG_SET		0xE5
 #define SDAM_PBS_TRIG_CLR		0xE6
+#define SDAM_PERIPH_SIZE		0x100
 
 struct sdam_chip {
 	struct regmap			*regmap;
@@ -137,6 +139,10 @@ static int sdam_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 	sdam->size = val * 32;
+	if (SDAM_MEM_START + sdam->size > SDAM_PERIPH_SIZE) {
+		dev_err(&pdev->dev, "Invalid SDAM size %u\n", sdam->size);
+		return -EINVAL;
+	}
 
 	sdam->sdam_config.dev = &pdev->dev;
 	sdam->sdam_config.name = "spmi_sdam";
@@ -144,7 +150,14 @@ static int sdam_probe(struct platform_device *pdev)
 	sdam->sdam_config.owner = THIS_MODULE;
 	sdam->sdam_config.add_legacy_fixed_of_cells = true;
 	sdam->sdam_config.stride = 1;
-	sdam->sdam_config.size = sdam->size;
+	/*
+	 * SDAM nvmem offsets address registers directly within the 256-byte
+	 * peripheral window, covering [SDAM_MEM_START, SDAM_MEM_START + sdam->size)
+	 * and the PBS trigger registers at 0xE5/0xE6; sdam_is_valid() enforces
+	 * exact sub-region bounds.
+	 */
+	sdam->sdam_config.size = max(SDAM_MEM_START + sdam->size,
+				     SDAM_PBS_TRIG_CLR + 1U);
 	sdam->sdam_config.word_size = 1;
 	sdam->sdam_config.reg_read = sdam_read;
 	sdam->sdam_config.reg_write = sdam_write;
