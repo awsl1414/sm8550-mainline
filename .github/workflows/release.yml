@@ -17,13 +17,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. 7.3.6)'
+        description: 'Release tag (e.g. 7.4)'
         required: true
         type: string
       branch:
         description: 'Kernel branch to build'
         required: true
-        default: 'sheng-7.3.6'
+        default: 'sheng-7.4'
         type: string
       llvm_version:
         description: 'LLVM major version (e.g. 23; installed from apt.llvm.org for >= 19)'
@@ -138,11 +138,14 @@ jobs:
           set -euo pipefail
           # With CONFIG_LOCALVERSION_AUTO=y, scripts/setlocalversion only emits
           # the "-NNNNN-gSHA" commit count when the annotated upstream tag
-          # (e.g. v7.3.6 from the stable tree) is present. Fetch it if the
-          # repository does not carry it. Do NOT pass --depth here: a shallow
+          # (e.g. v7.4 for 7.4.0, or v7.4.1 for 7.4.1) is present. Fetch it if
+          # the repository does not carry it. Do NOT pass --depth here: a shallow
           # fetch in a normal (non-shallow) clone marks the repository shallow
           # and cuts off history, which breaks the commit count.
           tag="v${VERSION}"
+          if [[ "$VERSION" == *.0 ]]; then
+            tag="v${VERSION%.0}"
+          fi
           if git rev-parse -q --verify "refs/tags/${tag}^{tag}" >/dev/null; then
             echo "annotated tag ${tag} present"
             exit 0
