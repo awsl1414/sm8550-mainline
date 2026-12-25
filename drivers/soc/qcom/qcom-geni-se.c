@@ -1650,10 +1650,8 @@ static int geni_se_probe(struct platform_device *pdev)
 		}
 
 		ret = devm_clk_bulk_get(dev, wrapper->num_clks, wrapper->clks);
-		if (ret) {
-			dev_err(dev, "Err getting clks %d\n", ret);
-			return ret;
-		}
+		if (ret)
+			return dev_err_probe(dev, ret, "Err getting clks\n");
 	}
 
 	dev_set_drvdata(dev, wrapper);
