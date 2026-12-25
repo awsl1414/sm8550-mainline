@@ -59,6 +59,7 @@ struct fsa4480 {
 	struct typec_mux_dev *mux;
 
 	struct regmap *regmap;
+	struct regulator *vcc;
 
 	enum typec_orientation orientation;
 	unsigned long mode;
@@ -72,7 +73,7 @@ static const struct regmap_config fsa4480_regmap_config = {
 	.reg_bits = 8,
 	.val_bits = 8,
 	.max_register = FSA4480_MAX_REGISTER,
-	/* Accesses only done under fsa4480->lock */
+	/* Accesses are serialized by fsa4480->lock once the device is live. */
 	.disable_locking = true,
 };
 
@@ -243,6 +244,42 @@ out_error:
 	return ret;
 }
 
+static const struct reg_sequence fsa4480_init_seq[] = {
+	REG_SEQ0(FSA4480_SLOW_L,		0x00),
+	REG_SEQ0(FSA4480_SLOW_R,		0x00),
+	REG_SEQ0(FSA4480_SLOW_MIC,		0x00),
+	REG_SEQ0(FSA4480_SLOW_SENSE,		0x00),
+	REG_SEQ0(FSA4480_SLOW_GND,		0x00),
+	REG_SEQ0(FSA4480_DELAY_L_R,		0x00),
+	REG_SEQ0(FSA4480_DELAY_L_MIC,		0x00),
+	REG_SEQ0(FSA4480_DELAY_L_SENSE,	0x00),
+	REG_SEQ0(FSA4480_DELAY_L_AGND,		0x09),
+	REG_SEQ0(FSA4480_SWITCH_SELECT,	FSA4480_SEL_USB),
+};
+
+static int fsa4480_hw_init(struct fsa4480 *fsa)
+{
+	int ret;
+
+	ret = regmap_multi_reg_write(fsa->regmap, fsa4480_init_seq,
+				     ARRAY_SIZE(fsa4480_init_seq));
+	if (ret)
+		return ret;
+
+	ret = regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+	if (ret)
+		return ret;
+
+	return fsa4480_set(fsa);
+}
+
+static void fsa4480_disable_vcc(void *data)
+{
+	struct regulator *vcc = data;
+
+	regulator_disable(vcc);
+}
+
 static int fsa4480_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -267,9 +304,24 @@ static int fsa4480_probe(struct i2c_client *client)
 	if (IS_ERR(fsa->regmap))
 		return dev_err_probe(dev, PTR_ERR(fsa->regmap), "failed to initialize regmap\n");
 
-	ret = devm_regulator_get_enable_optional(dev, "vcc");
-	if (ret && ret != -ENODEV)
-		return dev_err_probe(dev, ret, "Failed to get regulator\n");
+	fsa->vcc = devm_regulator_get_optional(dev, "vcc");
+	if (IS_ERR(fsa->vcc)) {
+		if (PTR_ERR(fsa->vcc) == -ENODEV) {
+			fsa->vcc = NULL;
+		} else {
+			return dev_err_probe(dev, PTR_ERR(fsa->vcc),
+					     "Failed to get regulator\n");
+		}
+	}
+	if (fsa->vcc) {
+		ret = regulator_enable(fsa->vcc);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to enable vcc\n");
+
+		ret = devm_add_action_or_reset(dev, fsa4480_disable_vcc, fsa->vcc);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to add vcc cleanup\n");
+	}
 
 	ret = regmap_read(fsa->regmap, FSA4480_DEVICE_ID, &val);
 	if (ret)
@@ -285,18 +337,9 @@ static int fsa4480_probe(struct i2c_client *client)
 	fsa->mode = TYPEC_STATE_SAFE;
 	fsa->orientation = TYPEC_ORIENTATION_NONE;
 
-	/* set default settings */
-	regmap_write(fsa->regmap, FSA4480_SLOW_L, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_R, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_MIC, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_SENSE, 0x00);
-	regmap_write(fsa->regmap, FSA4480_SLOW_GND, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_R, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_MIC, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_SENSE, 0x00);
-	regmap_write(fsa->regmap, FSA4480_DELAY_L_AGND, 0x09);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, FSA4480_SEL_USB);
-	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, fsa->cur_enable);
+	ret = fsa4480_hw_init(fsa);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to initialize switch\n");
 
 	sw_desc.drvdata = fsa;
 	sw_desc.fwnode = dev_fwnode(dev);
@@ -319,6 +362,66 @@ static int fsa4480_probe(struct i2c_client *client)
 	i2c_set_clientdata(client, fsa);
 	return 0;
 }
+
+/*
+ * The switch also supplies bob1, which the codec's mic-bias and the eUSB2
+ * repeater draw from; drop vcc over system sleep and restore the register
+ * state on the way back (the chip has no regmap cache).
+ */
+static int __maybe_unused fsa4480_suspend_late(struct device *dev)
+{
+	struct fsa4480 *fsa = dev_get_drvdata(dev);
+
+	if (!fsa->vcc)
+		return 0;
+
+	return regulator_disable(fsa->vcc);
+}
+
+static int __maybe_unused fsa4480_resume_early(struct device *dev)
+{
+	struct fsa4480 *fsa = dev_get_drvdata(dev);
+	int ret;
+
+	if (!fsa->vcc)
+		return 0;
+
+	ret = regulator_enable(fsa->vcc);
+	if (ret)
+		return ret;
+
+	usleep_range(1000, 1100);
+
+	return 0;
+}
+
+/*
+ * The I2C adapter may not be resumed yet in the early resume phase, so redo
+ * the register programming in the regular resume callback.
+ */
+static int __maybe_unused fsa4480_resume(struct device *dev)
+{
+	struct fsa4480 *fsa = dev_get_drvdata(dev);
+	int ret;
+
+	if (!fsa->vcc)
+		return 0;
+
+	mutex_lock(&fsa->lock);
+	ret = fsa4480_hw_init(fsa);
+	mutex_unlock(&fsa->lock);
+
+	if (ret)
+		dev_err(dev, "failed to restore switch state: %d\n", ret);
+
+	return ret;
+}
+
+static const struct dev_pm_ops fsa4480_pm_ops = {
+	.suspend_late = pm_sleep_ptr(fsa4480_suspend_late),
+	.resume_early = pm_sleep_ptr(fsa4480_resume_early),
+	.resume = pm_sleep_ptr(fsa4480_resume),
+};
 
 static void fsa4480_remove(struct i2c_client *client)
 {
@@ -344,6 +447,7 @@ static struct i2c_driver fsa4480_driver = {
 	.driver = {
 		.name = "fsa4480",
 		.of_match_table = fsa4480_of_table,
+		.pm = pm_sleep_ptr(&fsa4480_pm_ops),
 	},
 	.probe		= fsa4480_probe,
 	.remove		= fsa4480_remove,

@@ -1235,9 +1235,27 @@ static int spi_geni_runtime_suspend(struct device *dev)
 {
 	struct spi_controller *spi = dev_get_drvdata(dev);
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
+	int ret;
 
-	return mas->dev_data->power_off ?
-	       mas->dev_data->power_off(&mas->se) : 0;
+	/*
+	 * QUP devices with power_off already disable their ICC paths inside
+	 * geni_se_resources_deactivate().  Only GENI devices without
+	 * power_on/power_off (e.g. sa8255p) need the ICC vote managed here.
+	 */
+	if (!mas->dev_data->power_off)
+		return geni_icc_disable(&mas->se);
+
+	ret = mas->dev_data->power_off(&mas->se);
+	if (ret) {
+		/*
+		 * geni_se_resources_deactivate() can fail before it reaches its
+		 * own geni_icc_disable(), so make sure the vote is dropped.
+		 */
+		geni_icc_disable(&mas->se);
+		return ret;
+	}
+
+	return 0;
 }
 
 static int spi_geni_runtime_resume(struct device *dev)
@@ -1246,16 +1264,35 @@ static int spi_geni_runtime_resume(struct device *dev)
 	struct spi_geni_master *mas = spi_controller_get_devdata(spi);
 	int ret;
 
-	if (mas->dev_data->power_on) {
+	if (!mas->dev_data->power_on) {
+		ret = geni_icc_enable(&mas->se);
+		if (ret)
+			return ret;
+	} else {
+		/*
+		 * geni_se_resources_activate() enables ICC first and rolls it
+		 * back itself if a later activation step fails.
+		 */
 		ret = mas->dev_data->power_on(&mas->se);
 		if (ret)
 			return ret;
 	}
 
-	if (mas->se.has_opp)
-		return dev_pm_opp_set_rate(mas->dev, mas->cur_sclk_hz);
+	if (mas->se.has_opp) {
+		ret = dev_pm_opp_set_rate(mas->dev, mas->cur_sclk_hz);
+		if (ret)
+			goto err_power_off;
+	}
 
 	return 0;
+
+err_power_off:
+	if (mas->dev_data->power_off)
+		mas->dev_data->power_off(&mas->se);
+	else
+		geni_icc_disable(&mas->se);
+
+	return ret;
 }
 
 static int spi_geni_suspend(struct device *dev)

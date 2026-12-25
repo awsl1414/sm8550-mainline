@@ -212,6 +212,22 @@ struct msm_gpu {
 	/* does gpu need hw_init? */
 	bool needs_hw_init;
 
+	/* consecutive recovery attempts that failed to bring up hw_init */
+	unsigned int recover_failures;
+
+	/* recovery work queued after a submit hw_init failure, not yet handled */
+	bool hw_init_recovery_pending;
+
+	/* faulting ring/fence awaiting advance until recovery succeeds */
+	struct msm_ringbuffer *recover_hang_ring;
+	uint32_t recover_hang_fence;
+
+	/* spinlock protects deferred fault crashstate capture state */
+	spinlock_t fault_capture_lock;
+	struct msm_gpu_fault_info pending_fault_info;
+	struct completion *pending_fault_done;
+	bool fault_capture_pending;
+
 	/**
 	 * global_faults: number of GPU hangs not attributed to a particular
 	 * address space
@@ -790,7 +806,9 @@ static inline void msm_gpu_crashstate_put(struct msm_gpu *gpu)
 	mutex_unlock(&gpu->lock);
 }
 
-void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu, struct msm_gpu_fault_info *fault_info);
+void msm_gpu_fault_crashstate_capture(struct msm_gpu *gpu,
+				      struct msm_gpu_fault_info *fault_info,
+				      struct completion *done);
 
 /*
  * Simple macro to semi-cleanly add the MAP_PRIV flag for targets that can

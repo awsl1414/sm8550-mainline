@@ -457,6 +457,16 @@ config VIDEO_OV02A10
 	  To compile this driver as a module, choose M here: the
 	  module will be called ov02a10.
 
+config VIDEO_OV02B1B
+	tristate "OmniVision OV02B1B sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the OmniVision
+	  OV02B1B camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ov02b1b.
+
 config VIDEO_OV02E10
 	tristate "OmniVision OV02E10 sensor support"
 	select V4L2_CCI_I2C
@@ -516,6 +526,16 @@ config VIDEO_OV13B10
 	help
 	  This is a Video4Linux2 sensor driver for the OmniVision
 	  OV13B10 camera.
+
+config VIDEO_OV32D40
+	tristate "OmniVision OV32D40 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the OmniVision
+	  OV32D40 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ov32d40.
 
 config VIDEO_OV2640
 	tristate "OmniVision OV2640 sensor support"
@@ -878,6 +898,17 @@ config VIDEO_S5KJN5
 
 	  To compile this driver as a module, choose M here: the
 	  module will be called s5kjn5.
+
+config VIDEO_S5KJN1_SHENG
+	tristate "Samsung S5KJN1 sensor support for sheng"
+	select V4L2_CCI_I2C
+	depends on VIDEO_S5KJN1=n
+	help
+	  This is a Video4Linux2 sensor driver for the Samsung
+	  S5KJN1 camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5kjn1.
 
 config VIDEO_T4KA3
 	tristate "Toshiba T4KA3 sensor support"

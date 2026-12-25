@@ -2434,7 +2434,22 @@ static int tx_macro_runtime_resume(struct device *dev)
 	return 0;
 }
 
+static int tx_macro_system_suspend(struct device *dev)
+{
+	struct tx_macro *tx = dev_get_drvdata(dev);
+
+	return lpass_macro_system_suspend(dev, tx->pds);
+}
+
+static int tx_macro_system_resume(struct device *dev)
+{
+	struct tx_macro *tx = dev_get_drvdata(dev);
+
+	return lpass_macro_system_resume(dev, tx->pds);
+}
+
 static const struct dev_pm_ops tx_macro_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(tx_macro_system_suspend, tx_macro_system_resume)
 	RUNTIME_PM_OPS(tx_macro_runtime_suspend, tx_macro_runtime_resume, NULL)
 };
 

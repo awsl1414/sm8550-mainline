@@ -30667,6 +30667,25 @@ F:	drivers/xen/swiotlb-xen.c
 F:	include/xen/arm/swiotlb-xen.h
 F:	include/xen/swiotlb-xen.h
 
+XIAOMI SHENG (SM8550) MAINLINE SUPPORT
+M:	adonix42 <elizabethcook7468@gmail.com>
+M:	logan <3030994569@qq.com>
+L:	linux-arm-msm@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/display/panel/novatek,nt36532e.yaml
+F:	Documentation/devicetree/bindings/hid/nanosic,wn8030.yaml
+F:	Documentation/devicetree/bindings/input/touchscreen/novatek,nt36532e-ts.yaml
+F:	Documentation/devicetree/bindings/soc/qcom/qcom,smp2p-sleepstate.yaml
+F:	arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+F:	drivers/gpu/drm/panel/panel-novatek-nt36532e.c
+F:	drivers/hid/hid-nanosic-wn8030.c
+F:	drivers/input/touchscreen/nt36532e/
+F:	drivers/power/supply/qcom_battmgr.c
+F:	drivers/soc/qcom/pmic_glink.c
+F:	drivers/soc/qcom/smp2p_sleepstate.c
+F:	drivers/usb/typec/ucsi/ucsi_glink.c
+F:	include/linux/soc/qcom/pmic_glink.h
+
 XFS FILESYSTEM
 M:	Carlos Maiolino <cem@kernel.org>
 L:	linux-xfs@vger.kernel.org

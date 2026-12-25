@@ -4,6 +4,7 @@
  */
 
 #include "drm/drm_bridge_connector.h"
+#include <drm/drm_panel.h>
 
 #include "msm_kms.h"
 #include "dsi.h"
@@ -457,6 +458,145 @@ static const struct drm_bridge_funcs dsi_mgr_bridge_funcs = {
 	.mode_valid = dsi_mgr_bridge_mode_valid,
 };
 
+static struct drm_panel *dsi_mgr_get_panel(struct msm_dsi *msm_dsi)
+{
+	if (!msm_dsi || !msm_dsi->next_bridge)
+		return NULL;
+
+	return drm_panel_bridge_get_panel(msm_dsi->next_bridge);
+}
+
+bool msm_dsi_manager_seamless_mode_valid(struct msm_dsi *msm_dsi,
+					 const struct drm_display_mode *old_mode,
+					 const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi *other_dsi;
+	struct drm_panel *panel = dsi_mgr_get_panel(msm_dsi);
+
+	if (!msm_dsi || !msm_dsi->host || !IS_BONDED_DSI() ||
+	    !IS_MASTER_DSI_LINK(msm_dsi->id))
+		return false;
+
+	other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	if (!other_dsi || !other_dsi->host)
+		return false;
+
+	if (!panel || !panel->funcs->seamless_mode_valid)
+		return false;
+
+	if (!drm_mode_equal(old_mode, new_mode) &&
+	    (old_mode->hdisplay != new_mode->hdisplay ||
+	     old_mode->vdisplay != new_mode->vdisplay))
+		return false;
+
+	return panel->funcs->seamless_mode_valid(panel, old_mode, new_mode);
+}
+
+int msm_dsi_manager_seamless_mode_set(struct msm_dsi *msm_dsi,
+				      const struct drm_display_mode *old_mode,
+				      const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi *other_dsi;
+	int ret;
+
+	if (!msm_dsi || !msm_dsi->host || !IS_BONDED_DSI() ||
+	    !IS_MASTER_DSI_LINK(msm_dsi->id))
+		return -EINVAL;
+
+	other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	if (!other_dsi || !other_dsi->host)
+		return -EINVAL;
+
+	ret = msm_dsi_host_seamless_mode_set(msm_dsi->host, new_mode, true);
+	if (ret)
+		return ret;
+
+	ret = msm_dsi_host_seamless_mode_set(other_dsi->host, new_mode, true);
+	if (ret) {
+		msm_dsi_host_seamless_mode_set(msm_dsi->host, old_mode, true);
+		msm_dsi_host_seamless_mode_set(other_dsi->host, old_mode, true);
+		msm_dsi_host_timing_db_update(msm_dsi->host, false);
+		msm_dsi_host_timing_db_update(other_dsi->host, false);
+	}
+
+	return ret;
+}
+
+void msm_dsi_manager_seamless_begin(struct msm_dsi *msm_dsi)
+{
+	struct drm_panel *panel = dsi_mgr_get_panel(msm_dsi);
+
+	if (panel && panel->funcs->seamless_mode_begin)
+		panel->funcs->seamless_mode_begin(panel);
+}
+
+void msm_dsi_manager_seamless_timing_flush(struct msm_dsi *msm_dsi)
+{
+	struct msm_dsi *other_dsi;
+
+	if (!msm_dsi || !msm_dsi->host || !IS_BONDED_DSI() ||
+	    !IS_MASTER_DSI_LINK(msm_dsi->id))
+		return;
+
+	msm_dsi_host_seamless_timing_flush(msm_dsi->host);
+
+	other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	if (other_dsi && other_dsi->host)
+		msm_dsi_host_seamless_timing_flush(other_dsi->host);
+}
+
+void msm_dsi_manager_seamless_pre_kickoff(struct msm_dsi *msm_dsi,
+					  const struct drm_display_mode *old_mode,
+					  const struct drm_display_mode *new_mode)
+{
+	struct drm_panel *panel = dsi_mgr_get_panel(msm_dsi);
+	int ret;
+
+	if (!panel || !panel->funcs->seamless_mode_pre_kickoff)
+		return;
+
+	ret = panel->funcs->seamless_mode_pre_kickoff(panel, old_mode, new_mode);
+	if (ret)
+		dev_err(panel->dev, "seamless pre-kickoff command failed: %d\n", ret);
+}
+
+void msm_dsi_manager_seamless_post_kickoff(struct msm_dsi *msm_dsi,
+					   const struct drm_display_mode *old_mode,
+					   const struct drm_display_mode *new_mode)
+{
+	struct drm_panel *panel = dsi_mgr_get_panel(msm_dsi);
+	int ret;
+
+	/* N81A requires B2/B3 after all physical encoders have kicked off. */
+	if (panel && panel->funcs->seamless_mode_post_kickoff) {
+		ret = panel->funcs->seamless_mode_post_kickoff(panel, old_mode,
+								new_mode);
+		if (ret)
+			dev_err(panel->dev,
+				"seamless post-kickoff command failed: %d\n", ret);
+	}
+}
+
+void msm_dsi_manager_seamless_complete(struct msm_dsi *msm_dsi)
+{
+	struct msm_dsi *other_dsi;
+	int ret;
+
+	if (!IS_BONDED_DSI() || !IS_MASTER_DSI_LINK(msm_dsi->id))
+		return;
+
+	other_dsi = dsi_mgr_get_other_dsi(msm_dsi->id);
+	ret = msm_dsi_host_timing_db_update(msm_dsi->host, false);
+	if (ret)
+		dev_err(&msm_dsi->pdev->dev, "failed to disable DSI timing DB: %d\n", ret);
+	if (other_dsi) {
+		ret = msm_dsi_host_timing_db_update(other_dsi->host, false);
+		if (ret)
+			dev_err(&other_dsi->pdev->dev,
+				"failed to disable DSI1 timing DB: %d\n", ret);
+	}
+}
+
 /* initialize bridge */
 int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 				   struct drm_encoder *encoder)
@@ -496,7 +636,7 @@ int msm_dsi_manager_connector_init(struct msm_dsi *msm_dsi,
 int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 {
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi0 = dsi_mgr_get_dsi(DSI_0);
+	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
 	bool is_read = (msg->rx_buf && msg->rx_len);
 	bool need_sync = (IS_SYNC_NEEDED() && !is_read);
@@ -507,14 +647,14 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 
 	/* In bonded master case, panel requires the same commands sent to
 	 * both DSI links. Host issues the command trigger to both links
-	 * when DSI_1 calls the cmd transfer function, no matter it happens
-	 * before or after DSI_0 cmd transfer.
+	 * when DSI_0 calls the cmd transfer function, no matter it happens
+	 * before or after DSI_1 cmd transfer.
 	 */
-	if (need_sync && (id == DSI_0))
+	if (need_sync && (id == DSI_1))
 		return is_read ? msg->rx_len : msg->tx_len;
 
-	if (need_sync && msm_dsi0) {
-		ret = msm_dsi_host_xfer_prepare(msm_dsi0->host, msg);
+	if (need_sync && msm_dsi1) {
+		ret = msm_dsi_host_xfer_prepare(msm_dsi1->host, msg);
 		if (ret) {
 			pr_err("%s: failed to prepare non-trigger host, %d\n",
 				__func__, ret);
@@ -533,25 +673,26 @@ int msm_dsi_manager_cmd_xfer(int id, const struct mipi_dsi_msg *msg)
 	msm_dsi_host_xfer_restore(host, msg);
 
 restore_host0:
-	if (need_sync && msm_dsi0)
-		msm_dsi_host_xfer_restore(msm_dsi0->host, msg);
+	if (need_sync && msm_dsi1)
+		msm_dsi_host_xfer_restore(msm_dsi1->host, msg);
 
 	return ret;
 }
 
-bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len)
+bool msm_dsi_manager_cmd_xfer_trigger(int id, u32 dma_base, u32 len,
+				      const struct msm_dsi_dma_schedule *schedule)
 {
 	struct msm_dsi *msm_dsi = dsi_mgr_get_dsi(id);
-	struct msm_dsi *msm_dsi0 = dsi_mgr_get_dsi(DSI_0);
+	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
 	struct mipi_dsi_host *host = msm_dsi->host;
 
-	if (IS_SYNC_NEEDED() && (id == DSI_0))
+	if (IS_SYNC_NEEDED() && (id == DSI_1))
 		return false;
 
-	if (IS_SYNC_NEEDED() && msm_dsi0)
-		msm_dsi_host_cmd_xfer_commit(msm_dsi0->host, dma_base, len);
+	if (IS_SYNC_NEEDED() && msm_dsi1)
+		msm_dsi_host_cmd_xfer_commit(msm_dsi1->host, dma_base, len, schedule);
 
-	msm_dsi_host_cmd_xfer_commit(host, dma_base, len);
+	msm_dsi_host_cmd_xfer_commit(host, dma_base, len, schedule);
 
 	return true;
 }

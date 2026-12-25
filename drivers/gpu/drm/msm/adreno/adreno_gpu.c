@@ -348,9 +348,8 @@ int adreno_fault_handler(struct msm_gpu *gpu, unsigned long iova, int flags,
 		fault_info.type  = type;
 		fault_info.block = block;
 
-		msm_gpu_fault_crashstate_capture(gpu, &fault_info);
-
-		complete_all(&adreno_gpu->fault_coredump_done);
+		msm_gpu_fault_crashstate_capture(gpu, &fault_info,
+						 &adreno_gpu->fault_coredump_done);
 	}
 
 	return 0;

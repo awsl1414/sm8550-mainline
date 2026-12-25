@@ -14,6 +14,16 @@ description:
   related to the remote processor.
 
 properties:
+  qcom,wakeup-source:
+    $ref: /schemas/types.yaml#/definitions/flag
+    description:
+      Arm the GLINK IPC interrupt as a system wakeup source while the
+      system is suspended, so that messages sent by the remote processor
+      during suspend-to-idle abort the suspend.  The interrupt is shared
+      by all endpoints/channels on the edge; there is no per-endpoint
+      filter.  This is an opt-in for edges whose traffic is expected to
+      abort suspend-to-idle (e.g. charger notifications).
+
   apr:
     $ref: /schemas/soc/qcom/qcom,apr.yaml#
     required:

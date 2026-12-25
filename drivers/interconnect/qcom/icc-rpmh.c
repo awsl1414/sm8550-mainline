@@ -72,6 +72,18 @@ void qcom_icc_pre_aggregate(struct icc_node *node)
 }
 EXPORT_SYMBOL_GPL(qcom_icc_pre_aggregate);
 
+static bool qcom_icc_node_has_bcm(const char *bcm_name,
+				  const struct qcom_icc_node *qn)
+{
+	size_t i;
+
+	for (i = 0; i < qn->num_bcms; i++)
+		if (qn->bcms[i]->name && !strcmp(qn->bcms[i]->name, bcm_name))
+			return true;
+
+	return false;
+}
+
 /**
  * qcom_icc_aggregate - aggregate bw for buckets indicated by tag
  * @node: node to aggregate
@@ -86,11 +98,25 @@ int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 {
 	size_t i;
 	struct qcom_icc_node *qn;
+	const struct qcom_icc_desc *desc;
+	bool has_floor_bcm;
 
 	qn = node->data;
+	desc = to_qcom_provider(node->provider)->desc;
 
 	if (!tag)
 		tag = QCOM_ICC_TAG_ALWAYS;
+
+	/*
+	 * Pre-sync_state floors stay intact for every bucket not listed in
+	 * @init_floor_drop_buckets (notably AMC and WAKE).  Only the listed
+	 * buckets drop the core's INT_MAX floor, optionally keeping a small
+	 * clamp on @init_floor_bcm; see struct qcom_icc_desc.
+	 */
+	has_floor_bcm = (node->init_avg || node->init_peak) &&
+			desc->init_floor_drop_buckets &&
+			desc->init_floor_bcm &&
+			qcom_icc_node_has_bcm(desc->init_floor_bcm, qn);
 
 	for (i = 0; i < QCOM_ICC_NUM_BUCKETS; i++) {
 		if (tag & BIT(i)) {
@@ -98,10 +124,26 @@ int qcom_icc_aggregate(struct icc_node *node, u32 tag, u32 avg_bw,
 			qn->max_peak[i] = max_t(u32, qn->max_peak[i], peak_bw);
 		}
 
-		if (node->init_avg || node->init_peak) {
-			qn->sum_avg[i] = max_t(u64, qn->sum_avg[i], node->init_avg);
-			qn->max_peak[i] = max_t(u64, qn->max_peak[i], node->init_peak);
+		if (!(node->init_avg || node->init_peak))
+			continue;
+
+		if (desc->init_floor_drop_buckets & BIT(i)) {
+			if (has_floor_bcm && desc->init_floor_value) {
+				u64 avg_floor = min_t(u64, node->init_avg,
+						      desc->init_floor_value);
+				u64 peak_floor = min_t(u64, node->init_peak,
+						       desc->init_floor_value);
+
+				qn->sum_avg[i] = max_t(u64, qn->sum_avg[i],
+						       avg_floor);
+				qn->max_peak[i] = max_t(u64, qn->max_peak[i],
+							peak_floor);
+			}
+			continue;
 		}
+
+		qn->sum_avg[i] = max_t(u64, qn->sum_avg[i], node->init_avg);
+		qn->max_peak[i] = max_t(u64, qn->max_peak[i], node->init_peak);
 	}
 
 	*agg_avg += avg_bw;
@@ -326,6 +368,7 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	qp->nodes = desc->nodes;
 	qp->num_bcms = desc->num_bcms;
 	qp->num_nodes = desc->num_nodes;
+	qp->desc = desc;
 
 	qp->voter = of_bcm_voter_get(qp->dev, NULL);
 	if (IS_ERR(qp->voter))

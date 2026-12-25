@@ -140,7 +140,8 @@ void a8xx_preempt_hw_init(struct msm_gpu *gpu)
 	/* Enable the GMEM save/restore feature for preemption */
 	gpu_write(gpu, REG_A6XX_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE_ENABLE, 0x1);
 
-	/* Reset the preemption state */
+	/* Cancel any stale preemption timer and reset the preemption state */
+	timer_delete_sync(&a6xx_gpu->preempt_timer);
 	set_preempt_state(a6xx_gpu, PREEMPT_NONE);
 
 	spin_lock_init(&a6xx_gpu->eval_lock);

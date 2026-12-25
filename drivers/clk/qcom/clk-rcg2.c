@@ -1319,7 +1319,7 @@ const struct clk_ops clk_gfx3d_ops = {
 };
 EXPORT_SYMBOL_GPL(clk_gfx3d_ops);
 
-static int clk_rcg2_set_force_enable(struct clk_hw *hw)
+static int __clk_rcg2_set_force_enable(struct clk_hw *hw, bool init)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 	const char *name = clk_hw_get_name(hw);
@@ -1341,8 +1341,16 @@ static int clk_rcg2_set_force_enable(struct clk_hw *hw)
 		udelay(1);
 	}
 
-	pr_err("%s: RCG did not turn on\n", name);
+	if (init)
+		pr_debug("%s: RCG did not turn on\n", name);
+	else
+		pr_err("%s: RCG did not turn on\n", name);
 	return -ETIMEDOUT;
+}
+
+static int clk_rcg2_set_force_enable(struct clk_hw *hw)
+{
+	return __clk_rcg2_set_force_enable(hw, false);
 }
 
 static int clk_rcg2_clear_force_enable(struct clk_hw *hw)
@@ -1450,7 +1458,7 @@ static int clk_rcg2_shared_enable(struct clk_hw *hw)
 	return clk_rcg2_clear_force_enable(hw);
 }
 
-static void clk_rcg2_shared_disable(struct clk_hw *hw)
+static void __clk_rcg2_shared_disable(struct clk_hw *hw, bool init)
 {
 	struct clk_rcg2 *rcg = to_clk_rcg2(hw);
 
@@ -1468,7 +1476,7 @@ static void clk_rcg2_shared_disable(struct clk_hw *hw)
 	 * the safe source is always on while application processor subsystem
 	 * is online. Therefore, the RCG can safely switch its parent.
 	 */
-	clk_rcg2_set_force_enable(hw);
+	__clk_rcg2_set_force_enable(hw, init);
 
 	regmap_write(rcg->clkr.regmap, rcg->cmd_rcgr + CFG_REG,
 		     rcg->safe_src_index << CFG_SRC_SEL_SHIFT);
@@ -1476,6 +1484,11 @@ static void clk_rcg2_shared_disable(struct clk_hw *hw)
 	update_config(rcg);
 
 	clk_rcg2_clear_force_enable(hw);
+}
+
+static void clk_rcg2_shared_disable(struct clk_hw *hw)
+{
+	__clk_rcg2_shared_disable(hw, false);
 }
 
 static u8 clk_rcg2_shared_get_parent(struct clk_hw *hw)
@@ -1541,8 +1554,12 @@ static int clk_rcg2_shared_init(struct clk_hw *hw)
 	 * The safest option here is to "park" the RCG at init so that the clk
 	 * can never get stuck on or off. This ensures the GDSC can't get
 	 * wedged.
+	 *
+	 * The parent PLL may not be running yet when the clock is registered,
+	 * so force-enabling during init-time parking can time out harmlessly;
+	 * keep the runtime pr_err() intact.
 	 */
-	clk_rcg2_shared_disable(hw);
+	__clk_rcg2_shared_disable(hw, true);
 
 	return 0;
 }

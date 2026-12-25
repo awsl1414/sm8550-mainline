@@ -1572,6 +1572,7 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	struct a6xx_gpu *a6xx_gpu = to_a6xx_gpu(adreno_gpu);
 	struct a6xx_gmu *gmu = &a6xx_gpu->gmu;
 	int active_submits;
+	int ret;
 
 	adreno_dump_info(gpu);
 
@@ -1590,6 +1591,7 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	 */
 
 	a6xx_gpu->hung = true;
+	gmu->hung = true;
 
 	pm_runtime_dont_use_autosuspend(&gpu->pdev->dev);
 
@@ -1624,7 +1626,7 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	pm_runtime_put_sync(&gpu->pdev->dev);
 
 	if (!wait_for_completion_timeout(&gmu->pd_gate, msecs_to_jiffies(1000)))
-		DRM_DEV_ERROR(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
+		dev_err(&gpu->pdev->dev, "cx gdsc didn't collapse\n");
 
 	dev_pm_genpd_remove_notifier(gmu->cxpd);
 
@@ -1638,8 +1640,17 @@ static void a6xx_recover(struct msm_gpu *gpu)
 	gpu->active_submits = active_submits;
 	mutex_unlock(&gpu->active_lock);
 
-	msm_gpu_hw_init(gpu);
-	a6xx_gpu->hung = false;
+	ret = msm_gpu_hw_init(gpu);
+	if (ret) {
+		dev_err(&gpu->pdev->dev,
+			"%s: hw_init failed during recovery: %d\n",
+			gpu->name, ret);
+		/* Keep hung set so the next stop forces a cold boot. */
+		a6xx_gpu->hung = true;
+		gmu->hung = true;
+	} else {
+		a6xx_gpu->hung = false;
+	}
 }
 
 static const char *a6xx_uche_fault_block(struct msm_gpu *gpu, u32 mid)

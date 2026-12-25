@@ -9,7 +9,7 @@
 #include "dp_panel.h"
 #include "disp/msm_disp_snapshot.h"
 
-#define DP_MAX_PIXEL_CLK_KHZ	675000
+#define DP_MAX_PIXEL_CLK_KHZ	700000
 
 struct msm_dp {
 	struct drm_device *drm_dev;
@@ -28,6 +28,11 @@ struct msm_dp {
 
 int msm_dp_display_get_modes(struct msm_dp *msm_dp_display);
 bool msm_dp_display_check_video_test(struct msm_dp *msm_dp_display);
+struct drm_dsc_config *msm_dp_get_dsc_config(struct msm_dp *msm_dp_display);
+void msm_dp_prepare_dsc_config(struct msm_dp *msm_dp_display,
+			       const struct drm_display_mode *mode, u32 bpp);
+void msm_dp_display_flush_pps(struct msm_dp *msm_dp_display);
+bool msm_dp_display_vsc_sdp_supported(const struct msm_dp *msm_dp_display);
 int msm_dp_display_get_test_bpp(struct msm_dp *msm_dp_display);
 void msm_dp_display_signal_audio_start(struct msm_dp *msm_dp_display);
 void msm_dp_display_signal_audio_complete(struct msm_dp *msm_dp_display);

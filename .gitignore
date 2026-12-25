@@ -196,3 +196,9 @@ sphinx_*/
 
 # bc language scripts (not LLVM bitcode)
 !kernel/time/timeconst.bc
+
+# GitHub Actions release workflow must stay tracked despite the dot-file ignore above
+!.github/
+
+# Release build output
+/out/

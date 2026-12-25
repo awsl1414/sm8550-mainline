@@ -17,6 +17,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_vblank.h>
 
 #include "msm_drv.h"
 #include "dpu_kms.h"
@@ -34,6 +35,7 @@
 #include "dpu_crtc.h"
 #include "dpu_trace.h"
 #include "dpu_core_irq.h"
+#include "dsi/dsi.h"
 #include "disp/msm_disp_snapshot.h"
 
 #define DPU_DEBUG_ENC(e, fmt, ...) DRM_DEBUG_ATOMIC("enc%d " fmt,\
@@ -62,6 +64,20 @@
 
 /* timeout in frames waiting for frame done */
 #define DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES 5
+
+/*
+ * Seamless switching waits for the active scan-out window. One 30 Hz frame
+ * is 33.3 ms; 40 retries with usleep_range(1000, 1200) bound that wait to
+ * ~48 ms (40 * 1.2 ms, ~40 ms typical) without busy-spinning. Combined with
+ * the N81A 60 Hz -> non-120 Hz extra vblank wait (~33 ms at 30 Hz), a single
+ * seamless commit can hold the panel mode_lock for ~80 ms worst case.
+ */
+#define DPU_ENCODER_SEAMLESS_ACTIVE_RETRIES	40
+
+static void dpu_encoder_seamless_kickoff_pre(
+		struct drm_encoder *drm_enc,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode);
 
 /**
  * enum dpu_enc_rc_events - events for resource control state machine
@@ -649,6 +665,8 @@ struct drm_dsc_config *dpu_encoder_get_dsc_config(struct drm_encoder *drm_enc)
 
 	if (dpu_enc->disp_info.intf_type == INTF_DSI)
 		return msm_dsi_get_dsc_config(priv->kms->dsi[index]);
+	if (dpu_enc->disp_info.intf_type == INTF_DP)
+		return msm_dp_get_dsc_config(priv->kms->dp[index]);
 
 	return NULL;
 }
@@ -1222,9 +1240,17 @@ static void dpu_encoder_virt_atomic_mode_set(struct drm_encoder *drm_enc,
 	num_dsc = dpu_rm_get_assigned_resources(&dpu_kms->rm, global_state,
 						drm_enc->crtc, DPU_HW_BLK_DSC,
 						hw_dsc, ARRAY_SIZE(hw_dsc));
-	for (i = 0; i < num_dsc; i++) {
-		dpu_enc->hw_dsc[i] = to_dpu_hw_dsc(hw_dsc[i]);
-		dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
+	for (i = 0; i < MAX_CHANNELS_PER_ENC; i++) {
+		/*
+		 * Clear stale entries: use_dsc_merge() counts non-NULL
+		 * hw_dsc pointers, and a leftover pair from a previous
+		 * DSC mode would wrongly disable merge_3d for the
+		 * following non-DSC mode (screen underflows, halves
+		 * duplicated).
+		 */
+		dpu_enc->hw_dsc[i] = i < num_dsc ? to_dpu_hw_dsc(hw_dsc[i]) : NULL;
+		if (i < num_dsc)
+			dsc_mask |= BIT(dpu_enc->hw_dsc[i]->idx - DSC_0);
 	}
 
 	dpu_enc->dsc_mask = dsc_mask;
@@ -1569,8 +1595,12 @@ void dpu_encoder_frame_done_callback(
 	if (event & (DPU_ENCODER_FRAME_EVENT_DONE
 			| DPU_ENCODER_FRAME_EVENT_ERROR
 			| DPU_ENCODER_FRAME_EVENT_PANEL_DEAD)) {
+		unsigned long lock_flags;
+		bool all_done = false;
 
+		spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
 		if (!dpu_enc->frame_busy_mask[0]) {
+			spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
 			/**
 			 * suppress frame_done without waiter,
 			 * likely autorefresh
@@ -1594,7 +1624,11 @@ void dpu_encoder_frame_done_callback(
 		if (!dpu_enc->frame_busy_mask[0]) {
 			atomic_set(&dpu_enc->frame_done_timeout_ms, 0);
 			timer_delete(&dpu_enc->frame_done_timer);
+			all_done = true;
+		}
+		spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
 
+		if (all_done) {
 			dpu_encoder_resource_control(drm_enc,
 					DPU_ENC_RC_EVENT_FRAME_DONE);
 
@@ -2096,8 +2130,16 @@ void dpu_encoder_prepare_for_kickoff(struct drm_encoder *drm_enc)
 		}
 	}
 
-	if (dpu_enc->dsc)
+	if (dpu_enc->dsc) {
 		dpu_encoder_prep_dsc(dpu_enc, dpu_enc->dsc);
+
+		if (dpu_enc->disp_info.intf_type == INTF_DP) {
+			struct msm_drm_private *priv = drm_enc->dev->dev_private;
+
+			msm_dp_display_flush_pps(priv->kms->dp[
+					dpu_enc->disp_info.h_tile_instance[0]]);
+		}
+	}
 }
 
 /**
@@ -2133,15 +2175,24 @@ void dpu_encoder_start_frame_done_timer(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	unsigned long timeout_ms;
+	unsigned long lock_flags;
 
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
 	timeout_ms = DPU_ENCODER_FRAME_DONE_TIMEOUT_FRAMES * 1000 /
 			drm_mode_vrefresh(&drm_enc->crtc->state->adjusted_mode);
 
-	atomic_set(&dpu_enc->frame_done_timeout_ms, timeout_ms);
-	mod_timer(&dpu_enc->frame_done_timer,
-			jiffies + msecs_to_jiffies(timeout_ms));
-
+	/*
+	 * Serialize against dpu_encoder_frame_done_callback() so a frame-done
+	 * IRQ that fires between kickoff and this call cannot leave
+	 * frame_done_timeout_ms non-zero with the timer still armed.
+	 */
+	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+	if (dpu_enc->frame_busy_mask[0]) {
+		atomic_set(&dpu_enc->frame_done_timeout_ms, timeout_ms);
+		mod_timer(&dpu_enc->frame_done_timer,
+				jiffies + msecs_to_jiffies(timeout_ms));
+	}
+	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
 }
 
 /**
@@ -2153,10 +2204,24 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 {
 	struct dpu_encoder_virt *dpu_enc;
 	struct dpu_encoder_phys *phys;
+	const struct drm_display_mode *old_mode = NULL;
+	const struct drm_display_mode *new_mode = NULL;
+	bool seamless = false;
 	unsigned int i;
 
 	DPU_ATRACE_BEGIN("encoder_kickoff");
 	dpu_enc = to_dpu_encoder_virt(drm_enc);
+	if (drm_enc->crtc) {
+		struct dpu_crtc_state *cstate =
+			to_dpu_crtc_state(drm_enc->crtc->state);
+
+		seamless = cstate->seamless_mode_prepared;
+		if (seamless) {
+			old_mode = &cstate->seamless_old_mode;
+			new_mode = &drm_enc->crtc->state->adjusted_mode;
+			dpu_encoder_seamless_kickoff_pre(drm_enc, old_mode, new_mode);
+		}
+	}
 
 	trace_dpu_enc_kickoff(DRMID(drm_enc));
 
@@ -2170,7 +2235,193 @@ void dpu_encoder_kickoff(struct drm_encoder *drm_enc)
 			phys->ops.handle_post_kickoff(phys);
 	}
 
+	/* The factory sends the panel command after the physical hooks. */
+	if (seamless)
+		dpu_encoder_seamless_post_kickoff(drm_enc, old_mode, new_mode);
+
 	DPU_ATRACE_END("encoder_kickoff");
+}
+
+static struct msm_dsi *dpu_encoder_get_dsi(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_drm_private *priv = drm_enc->dev->dev_private;
+
+	if (dpu_enc->disp_info.intf_type != INTF_DSI ||
+	    dpu_enc->disp_info.num_of_h_tiles < 1)
+		return NULL;
+
+	return priv->kms->dsi[dpu_enc->disp_info.h_tile_instance[0]];
+}
+
+unsigned int dpu_encoder_get_max_vrefresh(const struct drm_encoder *drm_enc)
+{
+	const struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+
+	if (!dpu_enc->connector)
+		return 0;
+
+	return dpu_enc->connector->display_info.monitor_range.max_vfreq;
+}
+
+static int dpu_encoder_seamless_wait_for_active(
+		struct drm_encoder *drm_enc,
+		const struct drm_display_mode *mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	int i;
+
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+		int active_start, active_end, line, retry;
+
+		if (!phys->ops.get_line_count)
+			continue;
+
+		active_start = mode->vtotal - 2 * mode->vsync_start +
+			mode->vsync_end;
+		/* Match the factory's cached vdisplay-based active window. */
+		active_end = active_start + mode->vdisplay - mode->vdisplay / 4;
+
+		line = phys->ops.get_line_count(phys);
+		/* Slave video encoders have no independently readable line count. */
+		if (line < 0)
+			continue;
+
+		for (retry = 0; retry < DPU_ENCODER_SEAMLESS_ACTIVE_RETRIES; retry++) {
+			if (line > active_start && line < active_end)
+				break;
+			usleep_range(1000, 1200);
+			line = phys->ops.get_line_count(phys);
+		}
+
+		if (retry == DPU_ENCODER_SEAMLESS_ACTIVE_RETRIES)
+			return -ETIMEDOUT;
+	}
+
+	return 0;
+}
+
+static int dpu_encoder_seamless_wait_for_vblank_active(
+		struct drm_encoder *drm_enc,
+		const struct drm_display_mode *mode)
+{
+	int ret;
+
+	if (!drm_enc->crtc)
+		return -EINVAL;
+
+	ret = drm_crtc_wait_one_vblank(drm_enc->crtc);
+	if (ret)
+		return ret;
+
+	return dpu_encoder_seamless_wait_for_active(drm_enc, mode);
+}
+
+static void dpu_encoder_seamless_pre_kickoff(struct drm_encoder *drm_enc)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
+	int i;
+
+	if (!msm_dsi || !drm_enc->crtc)
+		return;
+
+	/* atomic_begin() has now cleared the previous CTL flush masks. */
+	for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+		struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+		if (phys->ops.prepare_seamless_mode)
+			phys->ops.prepare_seamless_mode(phys,
+							drm_enc->crtc->state);
+	}
+}
+
+static void dpu_encoder_seamless_kickoff_pre(
+		struct drm_encoder *drm_enc,
+		const struct drm_display_mode *old_mode,
+		const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
+	int ret;
+
+	msm_dsi_manager_seamless_begin(msm_dsi);
+
+	ret = dpu_encoder_seamless_wait_for_active(drm_enc, old_mode);
+	if (ret)
+		DPU_ERROR("failed to wait for video active: %d\n", ret);
+
+	msm_dsi_manager_seamless_pre_kickoff(msm_dsi, old_mode, new_mode);
+
+	/* N81A's 60Hz pre-command is followed by a vblank/active wait. */
+	if (drm_mode_vrefresh(old_mode) == 60 &&
+	    drm_mode_vrefresh(new_mode) != 120) {
+		ret = dpu_encoder_seamless_wait_for_vblank_active(drm_enc, old_mode);
+		if (ret)
+			DPU_ERROR("failed to wait for video active: %d\n", ret);
+	}
+
+	/*
+	 * Real ordering of a seamless commit is:
+	 *   1. panel pre-kickoff command (old timing still running),
+	 *   2. N81A 60 Hz -> non-120 Hz only: wait one vblank + active window,
+	 *   3. latch DSI timing (TIMING_FLUSH) and arm DPU INTF timing flushes,
+	 *   4. caller triggers CTL_FLUSH,
+	 *   5. panel post-kickoff command (0xB2/0xB3) after the physical
+	 *      encoders have kicked off.
+	 *
+	 * The failing part of the DSI timing update (TIMING_DB_MODE=1 and the
+	 * shadow register writes) was already validated in
+	 * dpu_kms_prepare_commit(); only this final flush write is deferred
+	 * here so DSI and DPU timing never diverge on an error path.
+	 */
+	if (msm_dsi)
+		msm_dsi_manager_seamless_timing_flush(msm_dsi);
+	dpu_encoder_seamless_pre_kickoff(drm_enc);
+}
+
+bool dpu_encoder_seamless_mode_valid(struct drm_encoder *drm_enc,
+				     const struct drm_display_mode *old_mode,
+				     const struct drm_display_mode *new_mode)
+{
+	struct dpu_encoder_virt *dpu_enc = to_dpu_encoder_virt(drm_enc);
+	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
+
+	if (!msm_dsi || dpu_enc->disp_info.is_cmd_mode)
+		return false;
+
+	return msm_dsi_manager_seamless_mode_valid(msm_dsi, old_mode, new_mode);
+}
+
+int dpu_encoder_prepare_seamless_mode(struct drm_encoder *drm_enc,
+				      struct drm_crtc_state *crtc_state,
+				      const struct drm_display_mode *old_mode)
+{
+	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
+
+	if (!msm_dsi)
+		return -EINVAL;
+
+	return msm_dsi_manager_seamless_mode_set(msm_dsi, old_mode,
+						 &crtc_state->adjusted_mode);
+}
+
+void dpu_encoder_seamless_post_kickoff(struct drm_encoder *drm_enc,
+				       const struct drm_display_mode *old_mode,
+				       const struct drm_display_mode *new_mode)
+{
+	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
+
+	if (msm_dsi)
+		msm_dsi_manager_seamless_post_kickoff(msm_dsi, old_mode, new_mode);
+}
+
+void dpu_encoder_complete_seamless_mode(struct drm_encoder *drm_enc)
+{
+	struct msm_dsi *msm_dsi = dpu_encoder_get_dsi(drm_enc);
+
+	if (msm_dsi)
+		msm_dsi_manager_seamless_complete(msm_dsi);
 }
 
 static void dpu_encoder_helper_reset_mixers(struct dpu_encoder_phys *phys_enc)
@@ -2709,6 +2960,10 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 	struct dpu_encoder_virt *dpu_enc = timer_container_of(dpu_enc, t,
 							      frame_done_timer);
 	struct drm_encoder *drm_enc = &dpu_enc->base;
+	struct drm_crtc *crtc;
+	unsigned long lock_flags;
+	unsigned long busy_mask;
+	int timeout_ms;
 	u32 event;
 
 	if (!drm_enc->dev) {
@@ -2716,12 +2971,20 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 		return;
 	}
 
-	if (!dpu_enc->frame_busy_mask[0] || !dpu_enc->crtc) {
-		DRM_DEBUG_KMS("id:%u invalid timeout frame_busy_mask=%lu\n",
-			      DRMID(drm_enc), dpu_enc->frame_busy_mask[0]);
-		return;
-	} else if (!atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0)) {
+	spin_lock_irqsave(&dpu_enc->enc_spinlock, lock_flags);
+	timeout_ms = atomic_xchg(&dpu_enc->frame_done_timeout_ms, 0);
+	busy_mask = dpu_enc->frame_busy_mask[0];
+	crtc = dpu_enc->crtc;
+	spin_unlock_irqrestore(&dpu_enc->enc_spinlock, lock_flags);
+
+	if (!timeout_ms) {
 		DRM_DEBUG_KMS("id:%u invalid timeout\n", DRMID(drm_enc));
+		return;
+	}
+
+	if (!busy_mask || !crtc) {
+		DRM_DEBUG_KMS("id:%u invalid timeout frame_busy_mask=%lu\n",
+			      DRMID(drm_enc), busy_mask);
 		return;
 	}
 
@@ -2732,7 +2995,7 @@ static void dpu_encoder_frame_done_timeout(struct timer_list *t)
 
 	event = DPU_ENCODER_FRAME_EVENT_ERROR;
 	trace_dpu_enc_frame_done_timeout(DRMID(drm_enc), event);
-	dpu_crtc_frame_event_cb(dpu_enc->crtc, event);
+	dpu_crtc_frame_event_cb(crtc, event);
 }
 
 static const struct drm_encoder_helper_funcs dpu_encoder_helper_funcs = {

@@ -1764,7 +1764,22 @@ static int va_macro_runtime_resume(struct device *dev)
 }
 
 
+static int va_macro_system_suspend(struct device *dev)
+{
+	struct va_macro *va = dev_get_drvdata(dev);
+
+	return lpass_macro_system_suspend(dev, va->pds);
+}
+
+static int va_macro_system_resume(struct device *dev)
+{
+	struct va_macro *va = dev_get_drvdata(dev);
+
+	return lpass_macro_system_resume(dev, va->pds);
+}
+
 static const struct dev_pm_ops va_macro_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(va_macro_system_suspend, va_macro_system_resume)
 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)
 };
 
