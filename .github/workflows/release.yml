@@ -17,13 +17,13 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. 7.3.10)'
+        description: 'Release tag (e.g. 7.3.11)'
         required: true
         type: string
       branch:
         description: 'Kernel branch to build'
         required: true
-        default: 'sheng-7.3.10'
+        default: 'sheng-7.3.11'
         type: string
       llvm_version:
         description: 'LLVM major version (e.g. 23; installed from apt.llvm.org for >= 19)'
