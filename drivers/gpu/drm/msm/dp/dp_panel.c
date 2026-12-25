@@ -873,11 +873,11 @@ void msm_dp_panel_dsc_hw_config(struct msm_dp_panel *msm_dp_panel,
 		msm_dp_write_link(panel, DP_PPS_PB_4_7 + i * 4, parity_word);
 	}
 
-	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO_COUNT, dto_count);
+	msm_dp_write_pn(panel, MMSS_DP_DSC_DTO_COUNT, dto_count);
 	val = DP_DSC_DTO_ENABLE | BIT(3) | FIELD_PREP(GENMASK(15, 8), 1) |
 		FIELD_PREP(GENMASK(23, 16), 3);
 	val &= ~DP_DSC_DTO_ACK;
-	msm_dp_write_p0(panel, MMSS_DP_DSC_DTO, val);
+	msm_dp_write_pn(panel, MMSS_DP_DSC_DTO, val);
 
 	val = BIT(0) |
 		(((3 - bytes_per_line % 3) % 3) << 3) |
